@@ -97,24 +97,6 @@ node maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|gi
 - Mirror酱成功时输出仍保持原有 12 个字段：`downloadSource` 为 `mirrorchyan`，`downloadUrl` 为带时效链接，`updateType` 为 `full` 或 `incremental`；
 - 输出、错误信息与日志均不会包含 CDK 明文。
 
-## 测试与验证
-
-环境：Node.js 18+；PowerShell 脚本需要 Windows PowerShell 5.1+。
-
-```powershell
-.\tests\run-tests.cmd
-# 或者分别运行：
-node tests\patcher.test.js
-node tests\update-check.test.js
-```
-
-- `tests/patcher.test.js`：应用/撤销、默认应用、幂等性、独立撤销互不破坏、备份时间戳排序与保留上限、源码/发布布局、参数校验、旧版原生跳过、辅助脚本生成、Mark-of-the-Web 清除等；
-- `tests/update-check.test.js`：SemVer 预发布排序、备份选择、Windows 资产筛选、三级回退与参数校验（使用本地 fetch 桩，不访问真实网络）；
-- 已在本机真实的 MaaEnd `v3.6.0-beta.3` / MXU 2.13.0 副本上完成实测：真实界面可加载新任务、添加并拖拽“关闭游戏”到任务链启动之前、新旧制作任务同时可见；真实 Go 服务收到正确区服 JSON；真实 ACL/Junction 阻止与恢复成功；完整撤销后 `interface.json`、`nodes.json`、`resource_adb/pipeline/nodes.json` 与 `ItemTransfer.json` 均与原始安装语义一致；
-- 已用真实 MaaEnd 副本验证 GUI 状态显示与按钮同步、发布 zip 扁平覆盖安装不覆盖 MaaEnd 原有 README/LICENSE。
-
-> 说明：未在真实游戏中执行完整自动化任务链；游戏内 OCR/模板识别与任务链启动后的实际画面重绑仍需在具体游戏会话中验收。MaaEnd 更新或重新解压后如果重新出现下载来源阻止标记，重新点击「应用补丁」/「启动 MaaEnd」或「解除文件阻止标记」即可。
-
 ## 兼容性与已知限制
 
 - 开发与验证基线：MaaEnd `v3.6.0-beta.3`（issue #7944 / #7796 对应版本）；对早期仍含新版 `Crafting` 与启动预任务的版本会按实际节点自动降级适配；
