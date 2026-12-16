@@ -25,26 +25,166 @@ function Test-IsAdministrator {
 
 function Invoke-Native {
     param([string]$FilePath, [string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'
     $output = & $FilePath @Arguments 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        throw "$FilePath 执行失败: $output"
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+        throw "$FilePath 执行失败（退出码 $exitCode）: $output"
     }
     return $output
 }
 
-if (-not (Test-IsAdministrator)) {
-    Write-Error '需要以管理员身份运行本脚本。'
-    exit 1
+function Get-FullPathNormalized {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+    } catch {
+        return $null
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($root -and $full.Length -gt $root.Length) {
+        $full = $full.TrimEnd('\', '/')
+    }
+    return $full
 }
 
-if (-not (Test-Path -LiteralPath $cacheDir)) {
-    Write-Error "未找到 cache 目录: $cacheDir"
-    exit 1
+function Test-SamePath {
+    param([string]$PathA, [string]$PathB)
+    $a = Get-FullPathNormalized $PathA
+    $b = Get-FullPathNormalized $PathB
+    if (-not $a -or -not $b) { return $false }
+    return [string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-$user = whoami
+function Get-EntryItem {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    try {
+        return Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        return $null
+    }
+}
 
-if ($Action -eq 'Block') {
+function Test-DirectoryPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        return [bool](Test-Path -LiteralPath $Path -PathType Container)
+    } catch {
+        return $false
+    }
+}
+
+function Test-IsReparsePoint {
+    param($Item)
+    return [bool]($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-LinkTargetPath {
+    param($Item)
+    if (-not $Item) { return $null }
+    try {
+        $targets = @()
+        if ($Item.PSObject.Properties['Target']) {
+            $targets = @($Item.Target | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        }
+        if ($targets.Count -ne 1) { return $null }
+        $raw = ([string]$targets[0]).Trim()
+        # Windows PowerShell 5.1 读取 junction 目标时可能带 Global\ 或 \??\ 前缀，统一还原为实际路径。
+        $raw = $raw -replace '^\\\\\?\\', ''
+        $raw = $raw -replace '^\\\?\?\\', ''
+        $raw = $raw -replace '^Global\\(?=[A-Za-z]:\\)', ''
+        if (-not [System.IO.Path]::IsPathRooted($raw)) {
+            $raw = Join-Path (Split-Path -Parent $Item.FullName) $raw
+        }
+        return (Get-FullPathNormalized $raw)
+    } catch {
+        return $null
+    }
+}
+
+function New-DirectoryJunction {
+    param(
+        [string]$LinkPath,
+        [string]$TargetPath
+    )
+    if (Get-EntryItem $LinkPath) {
+        throw "无法创建 junction：路径已存在：$LinkPath"
+    }
+    $targetArg = $TargetPath
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        # Windows PowerShell 5.1 的 New-Item -Target 会按通配符解析目标，[] 等字符需要转义。
+        $targetArg = [System.Management.Automation.WildcardPattern]::Escape($TargetPath)
+    }
+    New-Item -ItemType Junction -Path $LinkPath -Target $targetArg -ErrorAction Stop | Out-Null
+    $item = Get-EntryItem $LinkPath
+    if (-not $item -or -not (Test-IsReparsePoint $item)) {
+        throw "创建 junction 失败：$LinkPath"
+    }
+    $actual = Get-LinkTargetPath $item
+    if (-not (Test-SamePath $actual $TargetPath)) {
+        try { [System.IO.Directory]::Delete($LinkPath, $false) } catch { }
+        throw "创建的 junction 目标不符：$LinkPath -> $actual（预期：$TargetPath）"
+    }
+}
+
+function Remove-ReparsePointSafely {
+    param(
+        [string]$LinkPath,
+        [string]$ExpectedTarget
+    )
+    $item = Get-EntryItem $LinkPath
+    if (-not $item) { return }
+    if (-not (Test-IsReparsePoint $item)) {
+        throw "拒绝删除非重解析点路径：$LinkPath"
+    }
+    $actual = Get-LinkTargetPath $item
+    if (-not $actual -or -not (Test-SamePath $actual $ExpectedTarget)) {
+        throw "拒绝删除目标不符的重解析点：$LinkPath -> $actual（预期：$ExpectedTarget）"
+    }
+    # Directory.Delete(path, $false) 只移除 junction / 目录符号链接本身，不递归进入目标目录。
+    if ($item.PSIsContainer) {
+        [System.IO.Directory]::Delete($LinkPath, $false)
+    } else {
+        [System.IO.File]::Delete($LinkPath)
+    }
+    if (Get-EntryItem $LinkPath) {
+        throw "删除重解析点后路径仍然存在：$LinkPath"
+    }
+}
+
+function Assert-RedirectLinksMatch {
+    foreach ($name in $subDirs) {
+        $src = Join-Path $cacheDir $name
+        $dst = Join-Path $redirectRoot $name
+        $item = Get-EntryItem $src
+        if (-not $item) { continue }
+        if (Test-IsReparsePoint $item) {
+            if (-not $item.PSIsContainer) {
+                throw "缓存目录位置存在非目录重解析点，无法确认重定向目标，已中止：$src"
+            }
+            $target = Get-LinkTargetPath $item
+            if (-not $target) {
+                throw "无法读取已有重解析点的目标，已中止：$src（预期指向 $dst）"
+            }
+            if (-not (Test-SamePath $target $dst)) {
+                throw "已有重解析点指向了非预期目标，已中止：$src -> $target（预期：$dst）"
+            }
+        } elseif (-not $item.PSIsContainer) {
+            throw "缓存条目不是目录，无法安全重定向：$src"
+        }
+        if (Test-Path -LiteralPath $dst -PathType Leaf) {
+            throw "重定向目标位置已存在同名文件：$dst"
+        }
+    }
+}
+
+function Invoke-CacheBlock {
+    # 先做完整预检：任何已有重解析点目标不符都会在修改文件/ACL 前中止。
+    Assert-RedirectLinksMatch
+
     # 1. 创建外部重定向根目录
     New-Item -ItemType Directory -Path $redirectRoot -Force | Out-Null
 
@@ -53,15 +193,18 @@ if ($Action -eq 'Block') {
         $src = Join-Path $cacheDir $name
         $dst = Join-Path $redirectRoot $name
 
-        if (Test-Path -LiteralPath $src) {
-            $item = Get-Item -LiteralPath $src -Force
-            $isJunction = $item.Attributes -band [IO.FileAttributes]::ReparsePoint
-            if ($isJunction) {
+        $item = Get-EntryItem $src
+        if ($item) {
+            if (Test-IsReparsePoint $item) {
+                # 预检已确认该链接确实指向预期 $dst；目标目录若被删则补建，保持幂等。
+                if (-not (Test-DirectoryPath $dst)) {
+                    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+                }
                 Write-Host "已重定向: $name"
                 continue
             }
 
-            if (-not (Test-Path -LiteralPath $dst)) {
+            if (-not (Get-EntryItem $dst)) {
                 Move-Item -LiteralPath $src -Destination $dst -Force
                 Write-Host "已移动: $name -> $dst"
             } else {
@@ -80,9 +223,9 @@ if ($Action -eq 'Block') {
             }
         }
 
-        if (-not (Test-Path -LiteralPath $src)) {
+        if (-not (Get-EntryItem $src)) {
             New-Item -ItemType Directory -Path $dst -Force | Out-Null
-            Invoke-Native -FilePath 'cmd.exe' -Arguments @('/c', 'mklink', '/J', $src, $dst) | Out-Null
+            New-DirectoryJunction -LinkPath $src -TargetPath $dst
             Write-Host "已创建 junction: $name"
         }
     }
@@ -92,7 +235,11 @@ if ($Action -eq 'Block') {
     Write-Host "已禁止 cache 目录写入。"
     Write-Host "更新下载已被阻止。重定向数据保存在: $redirectRoot"
 }
-elseif ($Action -eq 'Unblock') {
+
+function Invoke-CacheUnblock {
+    # 预检同样适用于 Unblock：未知/目标不符的链接不会被删除或当作已重定向。
+    Assert-RedirectLinksMatch
+
     # 1. 移除 cache 的拒绝 ACL，并恢复当前用户完全控制，避免目录被锁死
     Invoke-Native -FilePath 'icacls.exe' -Arguments @($cacheDir, '/remove:d', $user) 2>$null | Out-Null
     Invoke-Native -FilePath 'icacls.exe' -Arguments @($cacheDir, '/grant', "$user`:(OI)(CI)F") 2>$null | Out-Null
@@ -103,20 +250,42 @@ elseif ($Action -eq 'Unblock') {
         $src = Join-Path $cacheDir $name
         $dst = Join-Path $redirectRoot $name
 
-        if (Test-Path -LiteralPath $src) {
-            $item = Get-Item -LiteralPath $src -Force
-            $isJunction = $item.Attributes -band [IO.FileAttributes]::ReparsePoint
-            if ($isJunction) {
-                Invoke-Native -FilePath 'cmd.exe' -Arguments @('/c', 'rmdir', $src) | Out-Null
-                Write-Host "已删除 junction: $name"
-            }
+        $item = Get-EntryItem $src
+        if ($item -and (Test-IsReparsePoint $item)) {
+            Remove-ReparsePointSafely -LinkPath $src -ExpectedTarget $dst
+            Write-Host "已删除 junction: $name"
         }
 
-        if (-not (Test-Path -LiteralPath $src) -and (Test-Path -LiteralPath $dst)) {
+        if (-not (Get-EntryItem $src) -and (Test-DirectoryPath $dst)) {
             Move-Item -LiteralPath $dst -Destination $src -Force
             Write-Host "已移回: $name"
+        }
+        if (-not (Get-EntryItem $src)) {
+            New-Item -ItemType Directory -Path $src -Force | Out-Null
         }
     }
 
     Write-Host "已恢复下载功能。"
+}
+
+try {
+    if (-not (Test-IsAdministrator)) {
+        throw '需要以管理员身份运行本脚本。'
+    }
+
+    if (-not (Test-Path -LiteralPath $cacheDir -PathType Container)) {
+        throw "未找到 cache 目录: $cacheDir"
+    }
+
+    $user = whoami
+
+    if ($Action -eq 'Block') {
+        Invoke-CacheBlock
+    } elseif ($Action -eq 'Unblock') {
+        Invoke-CacheUnblock
+    }
+    exit 0
+} catch {
+    [Console]::Error.WriteLine("错误: $($_.Exception.Message)")
+    exit 1
 }

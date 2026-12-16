@@ -4,16 +4,20 @@
  *
  * 功能（可独立开关）：
  *  1. --auto-update
- *     将 interface.json 的版本号改为 -custom 预发布版，让 MXU 跳过“启动时自动检查并下载更新”，
- *     从而把自动更新从强制改为非强制（设置中的手动检查更新仍可用）。
+ *     将 interface.json 的版本号改为 -custom 预发布版，让 MXU 跳过“启动时自动检查并下载更新”。
  *  2. --teleport
- *     恢复 ItemTransfer 的“自动传送至推荐地点 (AutoTeleport)”开关，默认关闭，
- *     关闭时跳过自动传送/进入会客室，由玩家手动定位并打开背包；
- *     同时修改 resource/pipeline/nodes.json，使流程支持直接进入背包分支。
+ *     恢复 ItemTransfer 的“自动传送至推荐地点 (AutoTeleport)”开关，默认关闭。
+ *  3. --local-hotkey
+ *     将快捷键改为仅在 MaaEnd 前台生效。
+ *  4. --launch-order
+ *     保留原有置顶预任务（用于首次连接控制器），额外加入可放在任务链任意位置的启动游戏任务，
+ *     从而允许“关闭游戏（并写入设置）→ 启动游戏”等排序，不再只能使用列表顶部的前置任务启动。
+ *  5. --legacy-crafting
+ *     在新版 Crafting 之外，恢复旧版“直接制作游戏当前选中物品”的简易制作与批量简易制作。
  *
  * 用法：
- *    node maaend-patcher.js [MaaEnd安装目录] [--auto-update] [--teleport]
- * 不带功能参数时，默认同时应用以上两个功能。
+ *   node maaend-patcher.js [MaaEnd安装目录] [功能参数...]
+ * 不带功能参数时，默认应用 auto-update、teleport、launch-order、legacy-crafting。
  * 不传目录时，默认使用脚本所在目录。
  */
 'use strict';
@@ -21,21 +25,51 @@
 const fs = require('fs');
 const path = require('path');
 
-function parseArgs(argv) {
-  let root = null;
-  const flags = new Set();
-  for (const arg of argv) {
-    if (arg.startsWith('--')) {
-      flags.add(arg.slice(2).toLowerCase());
-    } else if (!root) {
-      root = arg;
-    }
-  }
-  return { root: root ? path.resolve(root) : __dirname, flags };
-}
+const DEFAULT_ROOT = __dirname;
+const BACKUP_RELATIVE = path.join('cache', 'maaend-patcher-backup');
 
-const { root: ROOT, flags: FLAGS } = parseArgs(process.argv.slice(2));
-const BACKUP_DIR = path.join(ROOT, 'cache', 'maaend-patcher-backup');
+const LEGACY_TASK_FILE = 'MaaEndPatcherLegacyCrafting.json';
+const LEGACY_PIPELINE_FILE = 'MaaEndPatcherLegacyCrafting.json';
+const LEGACY_ADB_PIPELINE_FILE = 'MaaEndPatcherLegacyBatchCrafting.adb.json';
+const LEGACY_CRAFT_PREFIX = 'MaaEndPatcherLegacyCrafting_';
+const LEGACY_BATCH_PREFIX = 'MaaEndPatcherLegacyBatch_';
+
+const LAUNCH_TASK_FILE = 'MaaEndPatcherLaunchTasks.json';
+const LAUNCH_PIPELINE_FILE = 'MaaEndPatcherLaunchTasks.json';
+const LAUNCH_HELPER_FILE = 'MaaEndPatcherLaunchTask.ps1';
+const LAUNCH_PC_PREFIX = 'MaaEndPatcherLaunchGamePC';
+const LAUNCH_CLOUD_PREFIX = 'MaaEndPatcherLaunchCloudWeb';
+const LAUNCH_REGION_OPTION = 'MaaEndPatcherLaunchGamePCRegion';
+
+const LEGACY_CRAFT_TASK_NAME = 'LegacyCrafting';
+const LEGACY_BATCH_TASK_NAME = 'SimpleProductionBatchStart';
+
+const DEFAULT_PC_REGIONS = [
+  { name: 'CN', label: '国服 (官方启动器)' },
+  { name: 'Global', label: '国际服 (官方启动器)' },
+  { name: 'Bilibili', label: 'B服' },
+  { name: 'TapTap', label: 'TapTap' },
+  { name: 'Steam', label: 'Steam' },
+  { name: 'Epic', label: 'Epic' },
+];
+
+const APPLY_FEATURE_FLAGS = [
+  'auto-update',
+  'teleport',
+  'local-hotkey',
+  'launch-order',
+  'legacy-crafting',
+  'unblock-files',
+  'all',
+];
+const REVERT_FEATURE_FLAGS = [
+  'revert-auto-update',
+  'revert-teleport',
+  'revert-local-hotkey',
+  'revert-launch-order',
+  'revert-legacy-crafting',
+];
+const KNOWN_FLAGS = new Set([...APPLY_FEATURE_FLAGS, ...REVERT_FEATURE_FLAGS, 'help']);
 
 const log = {
   info: (...args) => console.log('[maaend-patcher]', ...args),
@@ -43,57 +77,196 @@ const log = {
   error: (...args) => console.error('[maaend-patcher]', ...args),
 };
 
-function readJson(file) {
+function createLogger(sink = console) {
+  return {
+    info: (...args) => sink.log('[maaend-patcher]', ...args),
+    warn: (...args) => sink.warn('[maaend-patcher]', ...args),
+    error: (...args) => sink.error('[maaend-patcher]', ...args),
+  };
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeImportPath(value) {
+  return String(value || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '');
+}
+
+/**
+ * 解析 JSON / JSONC（允许 //、/* *\/ 注释和尾随逗号，以及 UTF-8 BOM）。
+ * MaaEnd 开发/源码目录中的任务文件使用了 JSON5 风格注释，发布目录通常是严格 JSON；
+ * 两种格式都兼容可以避免读取任务配置时因注释直接失败。
+ */
+function parseJsonc(text) {
+  const source = String(text).replace(/^\uFEFF/, '');
+  let withoutComments = '';
+  let inString = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inString) {
+      withoutComments += ch;
+      if (ch === '\\') {
+        if (i + 1 < source.length) {
+          withoutComments += source[i + 1];
+          i++;
+        }
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      withoutComments += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i++;
+      if (i < source.length) withoutComments += source[i];
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n' || source[i] === '\r') withoutComments += source[i];
+        i++;
+      }
+      i++; // 跳过结束的 '/'
+      continue;
+    }
+    withoutComments += ch;
+  }
+
+  let cleaned = '';
+  inString = false;
+  for (let i = 0; i < withoutComments.length; i++) {
+    const ch = withoutComments[i];
+    if (inString) {
+      cleaned += ch;
+      if (ch === '\\') {
+        if (i + 1 < withoutComments.length) {
+          cleaned += withoutComments[i + 1];
+          i++;
+        }
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < withoutComments.length && /\s/.test(withoutComments[j])) j++;
+      if (withoutComments[j] === '}' || withoutComments[j] === ']') continue;
+    }
+    cleaned += ch;
+  }
+  return JSON.parse(cleaned);
+}
+
+function readJsonText(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parseJsonc(fs.readFileSync(file, 'utf8'));
   } catch (err) {
     throw new Error(`无法读取或解析 ${file}: ${err.message}`);
   }
 }
 
-function writeJson(file, data) {
-  // 写临时文件后重命名，避免进程中断导致目标文件损坏
-  const tmp = file + '.tmp';
-  const content = JSON.stringify(data, null, 4) + '\n';
-  fs.writeFileSync(tmp, content, 'utf8');
+function writeJsonText(file, data) {
+  return JSON.stringify(data, null, 4) + '\n';
+}
+
+function writeFileAtomic(file, content) {
+  // 同目录唯一临时文件 + rename，避免固定 .tmp 文件被并发运行互相覆盖或写到一半损坏。
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(
+    dir,
+    `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  );
   try {
+    fs.writeFileSync(tmp, content, 'utf8');
     fs.renameSync(tmp, file);
   } catch (err) {
-    // 跨文件系统或权限导致 rename 失败时，回退为直接写入
-    fs.writeFileSync(file, content, 'utf8');
     try {
-      fs.unlinkSync(tmp);
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     } catch (_) {
-      // 忽略清理失败
+      // 忽略临时文件清理失败，保留原始错误
     }
+    throw err;
   }
 }
 
-function backup(file) {
-  if (!fs.existsSync(file)) return;
-  try {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
-    const base = path.basename(file);
-    const dest = path.join(BACKUP_DIR, `${Date.now()}-${base}`);
-    fs.copyFileSync(file, dest);
-    log.info('已备份:', path.relative(ROOT, file), '->', path.relative(ROOT, dest));
+/**
+ * 清除 Windows 下载来源阻止标记（Mark of the Web / Zone.Identifier）。
+ * 从浏览器或聊天软件下载的压缩包被解压后，NTFS 会在大量文件上保留
+ * “来自其他计算机”的 Zone.Identifier；Windows/PowerShell/Explorer 可能因此
+ * 将文件视为不受信任。此函数只删除附加数据流，不修改文件内容。
+ */
+function unblockZoneIdentifiers(root, options = {}) {
+  const logger = options.logger || log;
+  let checked = 0;
+  let removed = 0;
+  let failed = 0;
+  const failures = [];
 
-    // 清理同名旧备份，最多保留 20 份，避免目录无限增长
-    const same = fs
-      .readdirSync(BACKUP_DIR)
-      .filter((f) => f.endsWith(`-${base}`))
-      .sort();
-    while (same.length > 20) {
-      const oldest = same.shift();
+  if (process.platform !== 'win32') {
+    return { checked, removed, failed, failures };
+  }
+
+  const walk = (dir) => {
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch (err) {
+      failed++;
+      failures.push({ path: dir, error: err.message });
+      return;
+    }
+    for (const name of names) {
+      const full = path.join(dir, name);
+      let stat;
       try {
-        fs.unlinkSync(path.join(BACKUP_DIR, oldest));
-      } catch (_) {
-        // 忽略清理失败
+        stat = fs.lstatSync(full);
+      } catch (err) {
+        failed++;
+        failures.push({ path: full, error: err.message });
+        continue;
+      }
+      // 不跟随符号链接/junction，避免进入缓存重定向目录或未知位置。
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      checked++;
+      try {
+        fs.unlinkSync(`${full}:Zone.Identifier`);
+        removed++;
+      } catch (err) {
+        // 大多数文件本来就没有附加数据流，ENOENT 属于正常情况。
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTSUP' || err.code === 'EINVAL')) continue;
+        failed++;
+        failures.push({ path: full, error: err.message });
       }
     }
-  } catch (err) {
-    log.warn('备份失败（继续）:', err.message);
+  };
+
+  walk(path.resolve(root));
+  if (removed > 0 || failed > 0) {
+    logger.info(`Windows 下载来源阻止标记：扫描 ${checked} 个文件，解除 ${removed} 个${failed ? `，失败 ${failed} 个` : ''}`);
   }
+  return { checked, removed, failed, failures };
 }
 
 /**
@@ -102,7 +275,7 @@ function backup(file) {
  * 版本带有预发布标签，且标签不是 beta/rc 时，MXU 会跳过自动更新。
  */
 function isAutoUpdateDisabled(interfaceData) {
-  const raw = String(interfaceData.version || '');
+  const raw = String((interfaceData && interfaceData.version) || '');
   if (raw === 'DEBUG_VERSION') return true;
   const m = raw.replace(/^v/i, '').match(/^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
   if (!m) return false;
@@ -134,34 +307,6 @@ function getPreReleaseNumber(versionStr) {
   return 1;
 }
 
-function patchInterface() {
-  const file = path.join(ROOT, 'interface.json');
-  if (!fs.existsSync(file)) {
-    log.warn('未找到 interface.json，跳过自动更新补丁');
-    return { name: 'interface', skipped: true, reason: 'missing' };
-  }
-
-  const data = readJson(file);
-  if (isAutoUpdateDisabled(data)) {
-    log.info('自动更新已是非强制（version=' + data.version + '），跳过');
-    return { name: 'interface', skipped: true, reason: 'already-patched' };
-  }
-
-  const m = String(data.version || '').replace(/^v/i, '').match(/^(\d+\.\d+\.\d+)/);
-  if (!m) {
-    log.warn('无法识别版本号，跳过 interface 补丁:', data.version);
-    return { name: 'interface', skipped: true, reason: 'bad-version' };
-  }
-
-  backup(file);
-  const oldVersion = data.version;
-  const preNum = getPreReleaseNumber(data.version);
-  data.version = `v${m[1]}-custom.${preNum}`;
-  writeJson(file, data);
-  log.info(`自动更新已改为非强制: ${oldVersion} -> ${data.version}`);
-  return { name: 'interface', patched: true, oldVersion, newVersion: data.version };
-}
-
 const AUTO_TELEPORT_OPTION = {
   type: 'switch',
   label: '自动传送至推荐地点',
@@ -188,289 +333,1622 @@ const AUTO_TELEPORT_OPTION = {
   ],
 };
 
-function patchItemTransfer() {
-  const file = path.join(ROOT, 'tasks', 'ItemTransfer.json');
-  if (!fs.existsSync(file)) {
-    log.warn('未找到 tasks/ItemTransfer.json，跳过库存转移补丁');
-    return { name: 'itemtransfer', skipped: true, reason: 'missing' };
+// ---------------------------------------------------------------------------
+// 旧版制作（issue #7796）与任务链启动（issue #7944）的 Pipeline / 任务生成器
+// ---------------------------------------------------------------------------
+
+const MATERIAL_INSUFFICIENT_EXPECTED = [
+  '当前材料不足',
+  '目前材料不足',
+  '(?i)Insufficient',
+  '素材が不足しています',
+  '肥料数量不足',
+  '肥料數量不足',
+  '肥料が足りません',
+  'Not enough',
+  '재료\\s*부족',
+];
+
+function buildLegacyCraftingNodes(options = {}) {
+  const modernRewardFlow = options.modernRewardFlow !== false;
+  const S = LEGACY_CRAFT_PREFIX;
+  const nodes = {
+    [`${S}Start`]: {
+      desc: '旧版通用简易制作入口（制作游戏当前选中的物品）',
+      pre_delay: 0,
+      post_delay: 0,
+      next: [`${S}EnterMenu`, '[JumpBack]SceneEnterMenuBackpackWithDepot'],
+    },
+    [`${S}EnterMenu`]: {
+      desc: '进入简易制作界面',
+      recognition: {
+        type: 'OCR',
+        param: {
+          roi: [900, 100, 349, 160],
+          expected: ['简易制作', '簡易製作', '(?i)Crafting', '道具製作', '간편 제작'],
+        },
+      },
+      action: { type: 'Click' },
+      post_wait_freezes: { time: 400, target: [0, 0, 200, 100] },
+      next: [`${S}EnterInMenu`],
+    },
+    [`${S}EnterInMenu`]: {
+      desc: '确认处于简易制作界面',
+      recognition: 'And',
+      all_of: ['InCrafting'],
+      next: [`${S}MaterialInsufficient`, `${S}ClickProduceBtn`],
+    },
+    [`${S}MaterialInsufficient`]: {
+      desc: '材料不足，直接结束旧版单次制作',
+      recognition: 'OCR',
+      roi: [986, 616, 294, 104],
+      expected: MATERIAL_INSUFFICIENT_EXPECTED.slice(),
+    },
+    [`${S}ClickProduceBtn`]: {
+      desc: '直接点击制作（不切换类别、不搜索物品）',
+      recognition: 'OCR',
+      roi: [1134, 614, 139, 95],
+      expected: ['制作', '製作', '(?i)Craft', '確定'],
+      action: 'Click',
+      next: [`${S}MaterialInsufficient`, `${S}CheckMaterialEnough`, `${S}CloseProductPopup`],
+    },
+    [`${S}CheckMaterialEnough`]: {
+      desc: '检测背包是否已满，背包已满则结束',
+      recognition: 'OCR',
+      roi: [409, 81, 439, 82],
+      expected: ['空间已满', '空間已滿', '可销毁或丢弃部分', '可銷毀或丟棄部分'],
+      next: [`${S}CreationFinish`, '[JumpBack]SceneAnyEnterWorld'],
+    },
+    [`${S}CloseProductPopup`]: {
+      desc: '制作成功确认，奖励界面交给 SceneAnyEnterWorld 记录后关闭',
+      recognition: {
+        type: 'TemplateMatch',
+        param: {
+          roi: [590, 573, 100, 117],
+          template: 'Common/Button/CloseRewardButton.png',
+          threshold: 0.9,
+        },
+      },
+      next: [`${S}CreationFinish`, '[JumpBack]SceneAnyEnterWorld'],
+    },
+    [`${S}CreationFinish`]: {
+      recognition: {
+        type: 'TemplateMatch',
+        param: {
+          roi: [-200, 0, 200, 200],
+          template: ['SceneManager/WorldMenu.png'],
+          green_mask: true,
+        },
+      },
+      pre_delay: 0,
+      post_delay: 0,
+    },
+  };
+  if (modernRewardFlow) {
+    nodes[`${S}Done`] = {
+      desc: '新版奖励确认已关闭，旧版单次简易制作完成',
+      pre_delay: 0,
+      post_delay: 0,
+    };
+    nodes[`${S}ClickProduceBtn`].anchor = {
+      SceneNoticeRewardsConfirmNextAnchor: `${S}Done`,
+    };
+    nodes[`${S}ClickProduceBtn`].next = [
+      'SceneNoticeRewardsConfirmWithAnchor',
+      `${S}MaterialInsufficient`,
+      `${S}CheckMaterialEnough`,
+      `${S}CloseProductPopup`,
+    ];
+  }
+  return nodes;
+}
+
+function buildLegacyBatchNodes(options = {}) {
+  const hasInCrafting = options.hasInCrafting !== false;
+  const modernRewardFlow = options.modernRewardFlow !== false;
+  const B = LEGACY_BATCH_PREFIX;
+
+  const pageRecognition = hasInCrafting
+    ? { desc: '确认处于简易制作页面（跟随游戏当前选中物品）', recognition: 'And', all_of: ['InCrafting'] }
+    : {
+        desc: '检测是否处于简易制作页面（兼容旧版标题识别）',
+        recognition: 'OCR',
+        roi: [0, 0, 263, 117],
+        expected: ['应急食药', '緊急食藥', 'Emergency', 'Ration'],
+      };
+
+  const nodes = {
+    [`${B}Start`]: {
+      desc: '旧版通用批量简易制作入口（假设已在简易制作界面选好要制作的道具）',
+      next: [`${B}CheckInPage`, `${B}End`],
+    },
+    [`${B}End`]: {
+      desc: '不是简易制作页面，结束并提示',
+      focus: {
+        'Node.Action.Succeeded': '请在简易制作界面中先选好要制作的道具，再启动此任务。',
+      },
+    },
+    [`${B}Loop`]: {
+      desc: '旧版批量制作循环：回到制作页则继续，直到材料不足或背包已满',
+      next: [`${B}CheckInPage`, `${B}Success1`, `${B}Success2`],
+    },
+    [`${B}MaterialInsufficient`]: {
+      desc: '材料不足，结束批量制作',
+      recognition: 'OCR',
+      roi: [986, 616, 294, 104],
+      expected: MATERIAL_INSUFFICIENT_EXPECTED.slice(),
+    },
+    [`${B}CheckMaterialEnough`]: {
+      desc: '检测背包是否已满，背包已满则结束',
+      recognition: 'OCR',
+      roi: [409, 81, 439, 82],
+      expected: [
+        '已充满',
+        '已充滿',
+        '(?i)Full',
+        '空间已满',
+        '空間已滿',
+        '可销毁或丢弃部分',
+        '可銷毀或丟棄部分',
+        'Discard',
+      ],
+    },
+    [`${B}CheckInPage`]: {
+      ...pageRecognition,
+      next: [`${B}MaterialInsufficient`, `${B}ClickMax`, `${B}ClickProduce`],
+    },
+    [`${B}ClickMax`]: {
+      desc: '点击最大份数按钮',
+      recognition: 'TemplateMatch',
+      roi: [1192, 562, 81, 80],
+      template: 'Crafting/MaxProductionBtn.png',
+      threshold: 0.95,
+      pre_delay: 0,
+      action: 'Click',
+      post_delay: 100,
+      next: [`${B}ClickProduce`],
+    },
+    [`${B}ClickProduce`]: {
+      desc: '点击制作按钮',
+      recognition: 'OCR',
+      roi: [1134, 614, 139, 95],
+      expected: ['制作', '製作', '(?i)Craft', '確定'],
+      pre_delay: 0,
+      action: 'Click',
+      post_delay: 0,
+      next: [`${B}CheckMaterialEnough`, `${B}Success1`, `${B}Success2`],
+    },
+    [`${B}Success1`]: {
+      desc: '识别制作成功提示（上方位置）',
+      recognition: 'OCR',
+      roi: [570, 55, 142, 84],
+      expected: ['制作成功', '製作成功', '(?i)Crafting\\s*Successful', 'Success', 'Crafted'],
+      next: [`${B}ClickRightDown`],
+    },
+    [`${B}Success2`]: {
+      desc: '识别制作成功提示（中部位置）',
+      recognition: 'OCR',
+      roi: [559, 335, 161, 102],
+      expected: ['制作成功', '製作成功', '(?i)Crafting\\s*Successful', 'Success', 'Crafted'],
+      next: [`${B}ClickRightDown`],
+    },
+    [`${B}ClickRightDown`]: {
+      desc: '点击右下角空白区域关闭旧版制作成功提示并继续循环',
+      pre_delay: 0,
+      action: 'Click',
+      target: [937, 556, 203, 117],
+      post_delay: 0,
+      next: [`${B}Loop`],
+    },
+  };
+
+  if (modernRewardFlow) {
+    nodes[`${B}ClickProduce`].anchor = {
+      SceneNoticeRewardsConfirmNextAnchor: `${B}Loop`,
+    };
+    nodes[`${B}ClickProduce`].next = [
+      'SceneNoticeRewardsConfirmWithAnchor',
+      `${B}MaterialInsufficient`,
+      `${B}CheckMaterialEnough`,
+      `${B}Success1`,
+      `${B}Success2`,
+    ];
+  }
+  return nodes;
+}
+
+function buildLegacyBatchAdbOverrides() {
+  return {
+    [`${LEGACY_BATCH_PREFIX}ClickMax`]: {
+      roi: [1190, 545, 80, 60],
+    },
+  };
+}
+
+function buildLegacyTasks(controllers, group) {
+  const validControllers =
+    Array.isArray(controllers) && controllers.length > 0
+      ? controllers
+      : [
+          'ADB',
+          'CloudADB',
+          'Linux-Gamescope',
+          'Linux-ScreenCast',
+          'Linux-Wlroots',
+          'MacOS-Background',
+          'MacOS-Front',
+          'PlayCover',
+          'Win32-Front',
+        ];
+  const validGroup = Array.isArray(group) && group.length > 0 ? group : ['backpack'];
+  return {
+    task: [
+      {
+        name: LEGACY_CRAFT_TASK_NAME,
+        label: '🧪简易制作（旧版·通用）',
+        entry: `${LEGACY_CRAFT_PREFIX}Start`,
+        description:
+          '旧版通用简易制作：进入简易制作界面后直接制作游戏当前选中的物品，不切换类别、不搜索物品，因此可制作随身装置、种植调配及游戏新增物品。请先在游戏内选好要制作的道具。',
+        group: validGroup,
+        controller: validControllers,
+      },
+      {
+        name: LEGACY_BATCH_TASK_NAME,
+        label: '🔨批量简易制作（旧版·通用）',
+        entry: `${LEGACY_BATCH_PREFIX}Start`,
+        description:
+          '旧版通用批量简易制作：对游戏当前选中的物品循环点击最大数量并制作，直到材料不足或背包已满。不切换类别、不搜索物品；请在简易制作界面中先选好要制作的道具再启动。',
+        group: validGroup,
+        controller: validControllers,
+      },
+    ],
+  };
+}
+
+function launchPcArgs(region) {
+  return [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    // {RESOURCE_DIR} 是最后加载的资源目录：PC 为 resource，CloudWeb 为 resource_cloud_web。
+    // 统一通过 ../resource 回到存放辅助脚本的基座 resource 目录。
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_FILE}`,
+    '-Mode',
+    'PC',
+    '-Region',
+    String(region),
+  ];
+}
+
+function launchCloudArgs() {
+  return [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_FILE}`,
+    '-Mode',
+    'CloudWeb',
+  ];
+}
+
+function normalizeRegions(regions) {
+  const source = Array.isArray(regions) && regions.length > 0 ? regions : DEFAULT_PC_REGIONS;
+  const seen = new Set();
+  const result = [];
+  for (const item of source) {
+    if (!item || typeof item.name !== 'string' || !/^[A-Za-z0-9_-]+$/.test(item.name)) continue;
+    if (seen.has(item.name)) continue;
+    seen.add(item.name);
+    result.push({ name: item.name, label: typeof item.label === 'string' && item.label ? item.label : item.name });
+  }
+  return result.length > 0 ? result : DEFAULT_PC_REGIONS;
+}
+
+function buildLaunchNodes(options = {}) {
+  const pcAvailable = options.pcAvailable !== false;
+  const cloudAvailable = options.cloudAvailable !== false;
+  const regions = normalizeRegions(options.regions);
+  const defaultRegion = regions.some((r) => r.name === options.defaultRegion)
+    ? options.defaultRegion
+    : regions[0].name;
+  const pcController = options.pcController || {};
+  const cloudController = options.cloudController || {};
+  const pcWin32 = pcController.win32 || {};
+  const cloudWin32 = cloudController.win32 || {};
+  const nodes = {};
+
+  if (pcAvailable) {
+    nodes[`${LAUNCH_PC_PREFIX}Start`] = {
+      desc: '任务链内启动游戏（PC）：调用 MaaEnd 自带 go-service 预任务处理区服、启动器、设置与窗口等待',
+      action: 'Command',
+      exec: 'powershell.exe',
+      args: launchPcArgs(defaultRegion),
+      next: [`${LAUNCH_PC_PREFIX}Bind`],
+    };
+    nodes[`${LAUNCH_PC_PREFIX}Bind`] = {
+      desc: '将当前 Win32 控制器重新绑定到启动后的终末地游戏窗口',
+      recognition: 'DirectHit',
+      action: 'BindTarget',
+      win32: {
+        class_regex: pcWin32.class_regex || 'UnityWndClass',
+        window_regex: pcWin32.window_regex || 'Endfield',
+      },
+      // MaaFramework 的 Command 动作不会因 helper 非零退出码自动失败；
+      // go-service 预任务返回时窗口本应已就绪，这里无需再等 5 分钟。
+      bind_timeout: 30000,
+    };
   }
 
-  const data = readJson(file);
-  const task = Array.isArray(data.task) ? data.task[0] : null;
-  if (!task || !Array.isArray(task.option) || !data.option) {
-    log.warn('tasks/ItemTransfer.json 结构异常，跳过');
-    return { name: 'itemtransfer', skipped: true, reason: 'bad-structure' };
+  if (cloudAvailable) {
+    nodes[`${LAUNCH_CLOUD_PREFIX}Start`] = {
+      desc: '任务链内启动游戏（网页）：调用 MaaEnd 自带 go-service 预任务打开云终末地外壳',
+      action: 'Command',
+      exec: 'powershell.exe',
+      args: launchCloudArgs(),
+      next: [`${LAUNCH_CLOUD_PREFIX}Bind`],
+    };
+    nodes[`${LAUNCH_CLOUD_PREFIX}Bind`] = {
+      desc: '将当前 Win32 控制器重新绑定到云游戏外壳窗口',
+      recognition: 'DirectHit',
+      action: 'BindTarget',
+      win32: {
+        class_regex: cloudWin32.class_regex || '^MaaEnd\\.CloudShell$',
+        window_regex: cloudWin32.window_regex || '^MaaEnd CloudShell',
+      },
+      bind_timeout: 30000,
+    };
+  }
+  return nodes;
+}
+
+function buildLaunchRegionOption(regions, defaultRegion) {
+  const normalized = normalizeRegions(regions);
+  const selectedDefault = normalized.some((r) => r.name === defaultRegion)
+    ? defaultRegion
+    : normalized[0].name;
+  return {
+    type: 'select',
+    label: '启动区服（任务链）',
+    description: '仅用于可放在任务链任意位置的“启动游戏（PC·任务链）”。自动检测启动器路径并跳过启动前设置；需要修改显示设置时请先放置“关闭游戏（PC）”并启用其“关闭后设置游戏”。',
+    controller: ['Win32-Front'],
+    cases: normalized.map((region) => ({
+      name: region.name,
+      label: region.label,
+      pipeline_override: {
+        [`${LAUNCH_PC_PREFIX}Start`]: {
+          args: launchPcArgs(region.name),
+        },
+      },
+    })),
+    default_case: selectedDefault,
+  };
+}
+
+function buildLaunchTasks(options = {}) {
+  const pcAvailable = options.pcAvailable !== false;
+  const cloudAvailable = options.cloudAvailable !== false;
+  const tasks = [];
+  if (pcAvailable) {
+    tasks.push({
+      name: 'PatcherLaunchGamePC',
+      label: '🚀启动游戏（PC·任务链）',
+      entry: `${LAUNCH_PC_PREFIX}Start`,
+      description:
+        '可放在任务链任意位置的 PC 启动游戏任务。保留顶部预任务用于首次连接控制器后，可把本任务放在“关闭游戏（PC）”之后实现“关游戏→写设置→再启动”；启动完成后会重新绑定游戏窗口。',
+      group: ['game_launch'],
+      controller: ['Win32-Front'],
+      option: [LAUNCH_REGION_OPTION],
+    });
+  }
+  if (cloudAvailable) {
+    tasks.push({
+      name: 'PatcherLaunchCloudWeb',
+      label: '🚀启动游戏（网页·任务链）',
+      entry: `${LAUNCH_CLOUD_PREFIX}Start`,
+      description:
+        '可放在任务链任意位置的云游戏启动任务。可与“关闭游戏（网页）”任意排序：先关闭外壳，再在任务链中重新打开并绑定云游戏窗口（默认隐藏悬浮球与延迟角标）。',
+      group: ['game_launch'],
+      controller: ['CloudWeb'],
+    });
+  }
+  return { task: tasks };
+}
+
+function buildLaunchHelperScript() {
+  return [
+    '# MaaEnd 补丁工具：普通任务链内的启动游戏辅助脚本',
+    '# 由 MaaEnd-Patcher 生成并管理；请勿手动修改，撤销 --launch-order 时会删除。',
+    '# 该脚本调用 MaaEnd 自带 go-service 的 LaunchGamePC / LaunchCloudWeb 预任务，',
+    '# 从而复用游戏路径检测、启动器界面自动化、启动前设置和窗口等待逻辑。',
+    '[CmdletBinding()]',
+    'param(',
+    "    [Parameter(Mandatory = $true)]",
+    "    [ValidateSet('PC', 'CloudWeb')]",
+    '    [string]$Mode,',
+    "    [string]$Region = 'CN'",
+    ')',
+    '',
+    "$ErrorActionPreference = 'Stop'",
+    '$resourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path',
+    '$root = Split-Path -Parent $resourceDir',
+    '$agentCandidates = @(',
+    "    (Join-Path $root 'agent\\go-service.exe'),",
+    "    (Join-Path (Split-Path -Parent $root) 'agent\\go-service.exe')",
+    ')',
+    '$agent = $agentCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1',
+    'if (-not $agent) {',
+    "    [Console]::Error.WriteLine('找不到 MaaEnd 的 agent\\go-service.exe，无法在任务链中启动游戏。')",
+    '    exit 1',
+    '}',
+    '',
+    "$agentRoot = Split-Path -Parent (Split-Path -Parent $agent)",
+    '# CloseGame 的等待上限是 5 秒；离开后给旧进程一点收尾时间，避免 go-service 误判',
+    '# “游戏仍在运行”而跳过启动，或绑定到尚未销毁的旧窗口/旧外壳。',
+    "$waitProcessName = if ($Mode -eq 'CloudWeb') { 'maaend-cloud' } else { 'Endfield' }",
+    '$waitDeadline = [DateTime]::UtcNow.AddSeconds(6)',
+    'while ((Get-Process -Name $waitProcessName -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $waitDeadline) {',
+    '    Start-Sleep -Milliseconds 300',
+    '}',
+    '',
+    'if ($Mode -eq \'CloudWeb\') {',
+    "    $taskName = 'LaunchCloudWeb'",
+    "    $options = @{ LaunchCloudWebHideFloatingBall = 'Yes' }",
+    '} else {',
+    "    $taskName = 'LaunchGamePC'",
+    "    $options = @{ LaunchGamePCRegion = $Region; LaunchGamePCLauncherPath = 'Auto'; LaunchGamePCGameSetting = 'No' }",
+    '}',
+    '$optionJson = $options | ConvertTo-Json -Compress',
+    '',
+    '# Windows PowerShell 5.1 直接把包含双引号的字符串传给原生 exe 会丢掉引号，',
+    '# 导致 go-service 收到非法 JSON 并退回默认区服。这里手动构造命令行并转义引号。',
+    "$escapedJson = $optionJson.Replace('\"', '\\\"')",
+    '$psi = New-Object System.Diagnostics.ProcessStartInfo',
+    '$psi.FileName = $agent',
+    '$psi.Arguments = \'--pretask \' + $taskName + \' "\' + $escapedJson + \'"\'',
+    '$psi.WorkingDirectory = $agentRoot',
+    '$psi.UseShellExecute = $false',
+    '$process = [System.Diagnostics.Process]::Start($psi)',
+    '$process.WaitForExit()',
+    'exit $process.ExitCode',
+    '',
+  ].join('\r\n');
+}
+
+// ---------------------------------------------------------------------------
+// Patcher 核心
+// ---------------------------------------------------------------------------
+
+class Patcher {
+  constructor(root, options = {}) {
+    this.root = path.resolve(root || DEFAULT_ROOT);
+    this.log = options.logger || log;
+    this.backupDir = path.join(this.root, BACKUP_RELATIVE);
   }
 
-  if (task.option.includes('AutoTeleport')) {
-    const existing = data.option.AutoTeleport;
-    const needUpdate =
-      existing &&
-      ((typeof existing.label === 'string' && existing.label.startsWith('$option.')) ||
-        (typeof existing.description === 'string' &&
-          !existing.description.includes('#C62828')));
-    if (needUpdate) {
-      backup(file);
-      data.option.AutoTeleport = AUTO_TELEPORT_OPTION;
-      writeJson(file, data);
-      log.info('已覆盖现有 AutoTeleport 配置并更新显示文案（修复 key 或颜色丢失）');
-      return { name: 'itemtransfer', patched: true };
+  resolveInterfaceFile() {
+    const candidates = [path.join(this.root, 'interface.json'), path.join(this.root, 'assets', 'interface.json')];
+    return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  getBaseDir() {
+    const intf = this.resolveInterfaceFile();
+    return intf ? path.dirname(intf) : this.root;
+  }
+
+  getTasksDir() {
+    const base = this.getBaseDir();
+    const candidates = [path.join(base, 'tasks'), path.join(this.root, 'tasks')];
+    return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+  }
+
+  getResourceDir() {
+    const base = this.getBaseDir();
+    const candidates = [path.join(base, 'resource'), path.join(this.root, 'resource')];
+    return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+  }
+
+  getNodesFile() {
+    const candidates = [
+      path.join(this.root, 'resource', 'pipeline', 'nodes.json'),
+      path.join(this.root, 'assets', 'resource', 'pipeline', 'nodes.json'),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  getAdbNodesFile() {
+    const candidates = [
+      path.join(this.root, 'resource_adb', 'pipeline', 'nodes.json'),
+      path.join(this.root, 'assets', 'resource_adb', 'pipeline', 'nodes.json'),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  readJson(file) {
+    return readJsonText(file);
+  }
+
+  writeJson(file, data) {
+    writeFileAtomic(file, writeJsonText(file, data));
+  }
+
+  writeFileIfChanged(file, content) {
+    if (fs.existsSync(file)) {
+      try {
+        if (fs.readFileSync(file, 'utf8') === content) return false;
+      } catch (_) {
+        // 读取失败时按需要更新处理
+      }
     }
-    log.info('ItemTransfer 已包含 AutoTeleport 选项，跳过');
-    return { name: 'itemtransfer', skipped: true, reason: 'already-patched' };
+    writeFileAtomic(file, content);
+    return true;
   }
 
-  backup(file);
-  task.option.unshift('AutoTeleport');
-  data.option.AutoTeleport = AUTO_TELEPORT_OPTION;
-  writeJson(file, data);
-  log.info('已恢复 ItemTransfer 的 AutoTeleport 开关（默认关闭 = 移除强制传送）');
-  return { name: 'itemtransfer', patched: true };
-}
-
-function patchNodes() {
-  const candidates = [
-    path.join(ROOT, 'resource', 'pipeline', 'nodes.json'),
-    path.join(ROOT, 'assets', 'resource', 'pipeline', 'nodes.json'),
-  ];
-  const file = candidates.find((p) => fs.existsSync(p));
-  if (!file) {
-    log.warn('未找到 resource/pipeline/nodes.json，跳过 pipeline 补丁');
-    return { name: 'nodes', skipped: true, reason: 'missing' };
+  listBackups(originalName) {
+    if (!fs.existsSync(this.backupDir)) return [];
+    const pattern = new RegExp(`^(\\d+)-${escapeRegExp(originalName)}$`);
+    return fs
+      .readdirSync(this.backupDir)
+      .map((name) => {
+        const m = name.match(pattern);
+        if (!m) return null;
+        return { name, file: path.join(this.backupDir, name), timestamp: Number(m[1]) };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.timestamp - b.timestamp || a.name.localeCompare(b.name));
   }
 
-  const data = readJson(file);
-  const itemTransfer = data.ItemTransfer;
-  if (!itemTransfer || !Array.isArray(itemTransfer.next)) {
-    log.warn('nodes.json 中未找到 ItemTransfer.next，跳过');
-    return { name: 'nodes', skipped: true, reason: 'bad-structure' };
+  findBackup(originalName) {
+    const backups = this.listBackups(originalName);
+    return backups.length ? backups[backups.length - 1].file : null;
   }
 
-  if (itemTransfer.next.includes('ItemTransferInBackpack')) {
-    log.info('ItemTransfer.next 已包含 ItemTransferInBackpack，跳过');
-    return { name: 'nodes', skipped: true, reason: 'already-patched' };
-  }
-
-  if (!data.ItemTransferInBackpack) {
-    log.warn('nodes.json 中未定义 ItemTransferInBackpack 节点，跳过插入（可能版本不匹配）');
-    return { name: 'nodes', skipped: true, reason: 'missing-node' };
-  }
-
-  backup(file);
-  const idx = itemTransfer.next.indexOf('ItemTransferStart');
-  if (idx >= 0) {
-    itemTransfer.next.splice(idx + 1, 0, 'ItemTransferInBackpack');
-  } else {
-    log.warn('ItemTransfer.next 中未找到 ItemTransferStart，跳过插入（可能版本不匹配）');
-    return { name: 'nodes', skipped: true, reason: 'missing-start' };
-  }
-  writeJson(file, data);
-  log.info('已为 ItemTransfer 增加直接进入背包的分支（配合 AutoTeleport=No 使用）');
-  return { name: 'nodes', patched: true };
-}
-
-function findBackup(originalName) {
-  if (!fs.existsSync(BACKUP_DIR)) return null;
-  const files = fs
-    .readdirSync(BACKUP_DIR)
-    .filter((f) => f.endsWith(`-${originalName}`))
-    .sort();
-  if (files.length === 0) return null;
-  // 取最新的备份（时间戳最大）
-  return path.join(BACKUP_DIR, files[files.length - 1]);
-}
-
-function revertInterface() {
-  const file = path.join(ROOT, 'interface.json');
-  const backupFile = findBackup('interface.json');
-  if (!backupFile) {
-    log.warn('没有找到 interface.json 的备份，无法撤销自动更新补丁');
-    return { name: 'interface-revert', skipped: true, reason: 'no-backup' };
-  }
-  fs.copyFileSync(backupFile, file);
-  log.info('已撤销自动更新补丁（还原 interface.json）');
-  return { name: 'interface-revert', patched: true };
-}
-
-function revertTeleport() {
-  const results = [];
-
-  const itemFile = path.join(ROOT, 'tasks', 'ItemTransfer.json');
-  const itemBackup = findBackup('ItemTransfer.json');
-  if (itemBackup && fs.existsSync(itemFile)) {
-    fs.copyFileSync(itemBackup, itemFile);
-    log.info('已撤销库存转移 AutoTeleport 补丁（还原 tasks/ItemTransfer.json）');
-    results.push({ name: 'itemtransfer-revert', patched: true });
-  } else {
-    results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'no-backup-or-missing' });
-  }
-
-  const nodeCandidates = [
-    path.join(ROOT, 'resource', 'pipeline', 'nodes.json'),
-    path.join(ROOT, 'assets', 'resource', 'pipeline', 'nodes.json'),
-  ];
-  const nodeFile = nodeCandidates.find((p) => fs.existsSync(p));
-  const nodeBackup = findBackup('nodes.json');
-  if (nodeFile && nodeBackup) {
-    fs.copyFileSync(nodeBackup, nodeFile);
-    log.info('已撤销 Pipeline 补丁（还原 nodes.json）');
-    results.push({ name: 'nodes-revert', patched: true });
-  } else {
-    results.push({ name: 'nodes-revert', skipped: true, reason: 'no-backup-or-missing' });
-  }
-
-  return results;
-}
-
-function getHotkeyConfigFile() {
-  const candidates = [
-    path.join(ROOT, 'config', 'mxu-MaaEnd.json'),
-    path.join(ROOT, 'config', 'mxu.json'),
-  ];
-  return candidates.find((p) => fs.existsSync(p)) || null;
-}
-
-function patchLocalHotkey() {
-  const file = getHotkeyConfigFile();
-  if (!file) {
-    log.warn('未找到 MaaEnd 配置文件（config/mxu-MaaEnd.json），跳过快捷键补丁');
-    return { name: 'local-hotkey', skipped: true, reason: 'missing-config' };
-  }
-  const data = readJson(file);
-  if (!data.settings) data.settings = {};
-  if (!data.settings.hotkeys) {
-    // 不硬编码默认快捷键，只创建空对象并关闭全局快捷键
-    data.settings.hotkeys = {};
-  }
-  if (data.settings.hotkeys.globalEnabled === false) {
-    log.info('快捷键已设为仅 MaaEnd 前台生效，跳过');
-    return { name: 'local-hotkey', skipped: true, reason: 'already-patched' };
-  }
-  backup(file);
-  data.settings.hotkeys.globalEnabled = false;
-  writeJson(file, data);
-  log.info('已将快捷键改为仅 MaaEnd 前台生效（关闭全局快捷键）');
-  return { name: 'local-hotkey', patched: true };
-}
-
-function revertLocalHotkey() {
-  const file = getHotkeyConfigFile();
-  if (!file) {
-    log.warn('未找到 MaaEnd 配置文件，无法撤销快捷键补丁');
-    return { name: 'local-hotkey-revert', skipped: true, reason: 'missing-config' };
-  }
-  const data = readJson(file);
-  if (!data.settings || !data.settings.hotkeys || data.settings.hotkeys.globalEnabled !== false) {
-    log.info('快捷键当前不是仅 MaaEnd 前台模式，跳过');
-    return { name: 'local-hotkey-revert', skipped: true, reason: 'not-patched' };
-  }
-  backup(file);
-
-  // 优先从备份恢复原始快捷键设置，避免覆盖用户原本的配置
-  const backupFile = findBackup('mxu-MaaEnd.json');
-  if (backupFile) {
+  backupFile(file) {
+    if (!fs.existsSync(file)) return null;
     try {
-      const backupData = readJson(backupFile);
-      if (backupData.settings && backupData.settings.hotkeys) {
-        data.settings.hotkeys = backupData.settings.hotkeys;
-        writeJson(file, data);
-        log.info('已从备份恢复原始快捷键设置');
-        return { name: 'local-hotkey-revert', patched: true };
+      fs.mkdirSync(this.backupDir, { recursive: true });
+      const base = path.basename(file);
+      let timestamp = Date.now();
+      let dest;
+      do {
+        dest = path.join(this.backupDir, `${timestamp}-${base}`);
+        timestamp++;
+      } while (fs.existsSync(dest));
+      fs.copyFileSync(file, dest);
+      this.log.info('已备份:', path.relative(this.root, file), '->', path.relative(this.root, dest));
+
+      const same = this.listBackups(base);
+      while (same.length > 20) {
+        const oldest = same.shift();
+        try {
+          fs.unlinkSync(oldest.file);
+        } catch (_) {
+          // 忽略清理失败
+        }
+      }
+      return dest;
+    } catch (err) {
+      this.log.warn('备份失败（继续）:', err.message);
+      return null;
+    }
+  }
+
+  getInterfaceData() {
+    const file = this.resolveInterfaceFile();
+    if (!file) return { file: null, data: null };
+    return { file, data: this.readJson(file) };
+  }
+
+  ensureInterfaceImports(importPaths) {
+    const { file, data } = this.getInterfaceData();
+    if (!file || !data) throw new Error('未找到 interface.json，无法写入任务导入项');
+    const imports = Array.isArray(data.import) ? data.import.slice() : [];
+    const existing = new Set(imports.map((item) => normalizeImportPath(item).toLowerCase()));
+    let changed = false;
+    for (const rel of importPaths) {
+      const normalized = normalizeImportPath(rel);
+      if (!existing.has(normalized.toLowerCase())) {
+        imports.push(normalized);
+        existing.add(normalized.toLowerCase());
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    data.import = imports;
+    // 这里不做整文件备份：auto-update 的原始备份必须保持为最新 interface 备份，
+    // 否则更新检查会把已改成 -custom 的版本当成原始版本；import 修改可通过撤销参数精确还原。
+    this.writeJson(file, data);
+    return true;
+  }
+
+  removeInterfaceImports(importPaths) {
+    const { file, data } = this.getInterfaceData();
+    if (!file || !data) return false;
+    if (!Array.isArray(data.import)) return false;
+    const targets = new Set(importPaths.map((item) => normalizeImportPath(item).toLowerCase()));
+    const filtered = data.import.filter((item) => !targets.has(normalizeImportPath(item).toLowerCase()));
+    if (filtered.length === data.import.length) return false;
+    data.import = filtered;
+    // 同 ensureInterfaceImports：避免生成新的 interface 备份覆盖 auto-update 的原始版本快照。
+    this.writeJson(file, data);
+    return true;
+  }
+
+  interfaceHasImport(importPath) {
+    const { data } = this.getInterfaceData();
+    if (!data || !Array.isArray(data.import)) return false;
+    const target = normalizeImportPath(importPath).toLowerCase();
+    return data.import.some((item) => normalizeImportPath(item).toLowerCase() === target);
+  }
+
+  installPipelineNodes(nodes, separateFileName) {
+    const nodesFile = this.getNodesFile();
+    if (nodesFile) {
+      const data = this.readJson(nodesFile);
+      let changed = false;
+      for (const [name, node] of Object.entries(nodes)) {
+        if (JSON.stringify(data[name]) !== JSON.stringify(node)) {
+          data[name] = node;
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.backupFile(nodesFile);
+        this.writeJson(nodesFile, data);
+      }
+      return { ok: true, changed, mode: 'merged', file: nodesFile };
+    }
+
+    const pipelineDir = path.join(this.getResourceDir(), 'pipeline');
+    if (!fs.existsSync(this.getResourceDir())) {
+      return { ok: false, changed: false, reason: 'missing-resource-dir' };
+    }
+    const separateFile = path.join(pipelineDir, separateFileName);
+    const content = writeJsonText(separateFile, nodes);
+    const changed = this.writeFileIfChanged(separateFile, content);
+    return { ok: true, changed, mode: 'separate', file: separateFile };
+  }
+
+  removePipelineNodes(nodeNames, separateFileName) {
+    let changed = false;
+    const nodesFile = this.getNodesFile();
+    if (nodesFile) {
+      const data = this.readJson(nodesFile);
+      let mergedChanged = false;
+      for (const name of nodeNames) {
+        if (Object.prototype.hasOwnProperty.call(data, name)) {
+          delete data[name];
+          mergedChanged = true;
+        }
+      }
+      if (mergedChanged) {
+        this.backupFile(nodesFile);
+        this.writeJson(nodesFile, data);
+        changed = true;
+      }
+    }
+    const separateCandidates = [
+      path.join(this.getResourceDir(), 'pipeline', separateFileName),
+      path.join(this.root, 'resource', 'pipeline', separateFileName),
+      path.join(this.root, 'assets', 'resource', 'pipeline', separateFileName),
+    ];
+    for (const file of new Set(separateCandidates)) {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  installAdbOverrides(overrides, separateFileName) {
+    const adbNodesFile = this.getAdbNodesFile();
+    if (adbNodesFile) {
+      const data = this.readJson(adbNodesFile);
+      let changed = false;
+      for (const [name, node] of Object.entries(overrides)) {
+        if (JSON.stringify(data[name]) !== JSON.stringify(node)) {
+          data[name] = node;
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.backupFile(adbNodesFile);
+        this.writeJson(adbNodesFile, data);
+      }
+      return { ok: true, changed, mode: 'merged', file: adbNodesFile };
+    }
+    const adbPipelineDirCandidates = [
+      path.join(this.getBaseDir(), 'resource_adb', 'pipeline'),
+      path.join(this.root, 'resource_adb', 'pipeline'),
+      path.join(this.root, 'assets', 'resource_adb', 'pipeline'),
+    ];
+    const adbDir = adbPipelineDirCandidates.find((p) => fs.existsSync(p));
+    if (!adbDir) return { ok: true, changed: false, mode: 'absent' };
+    const separateFile = path.join(adbDir, separateFileName);
+    const changed = this.writeFileIfChanged(separateFile, writeJsonText(separateFile, overrides));
+    return { ok: true, changed, mode: 'separate', file: separateFile };
+  }
+
+  removeAdbOverrides(nodeNames, separateFileName) {
+    let changed = false;
+    const adbNodesFile = this.getAdbNodesFile();
+    if (adbNodesFile) {
+      const data = this.readJson(adbNodesFile);
+      let mergedChanged = false;
+      for (const name of nodeNames) {
+        if (Object.prototype.hasOwnProperty.call(data, name)) {
+          delete data[name];
+          mergedChanged = true;
+        }
+      }
+      if (mergedChanged) {
+        this.backupFile(adbNodesFile);
+        this.writeJson(adbNodesFile, data);
+        changed = true;
+      }
+    }
+    const separateCandidates = [
+      path.join(this.getBaseDir(), 'resource_adb', 'pipeline', separateFileName),
+      path.join(this.root, 'resource_adb', 'pipeline', separateFileName),
+      path.join(this.root, 'assets', 'resource_adb', 'pipeline', separateFileName),
+    ];
+    for (const file of new Set(separateCandidates)) {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  collectAvailablePipelineNodes() {
+    const names = new Set();
+    const nodesFile = this.getNodesFile();
+    if (nodesFile) {
+      try {
+        Object.keys(this.readJson(nodesFile)).forEach((k) => names.add(k));
+      } catch (_) {
+        // 解析错误在具体安装步骤会给出更明确提示
+      }
+      return names;
+    }
+    const pipelineDirs = [
+      path.join(this.getBaseDir(), 'resource', 'pipeline'),
+      path.join(this.root, 'resource', 'pipeline'),
+      path.join(this.root, 'assets', 'resource', 'pipeline'),
+    ];
+    const seenDirs = new Set();
+    const scan = (dir) => {
+      if (!fs.existsSync(dir) || seenDirs.has(dir)) return;
+      seenDirs.add(dir);
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) scan(full);
+        else if (entry.isFile() && entry.name.endsWith('.json')) {
+          try {
+            Object.keys(this.readJson(full)).forEach((k) => names.add(k));
+          } catch (_) {
+            // 忽略非 pipeline JSON 或暂时无法解析的文件
+          }
+        }
+      }
+    };
+    pipelineDirs.forEach(scan);
+    return names;
+  }
+
+  isNativeLegacySupported() {
+    const tasksDir = this.getTasksDir();
+    const craftFile = path.join(tasksDir, 'Crafting.json');
+    const batchFile = path.join(tasksDir, 'SimpleProductionBatchStart.json');
+    if (!fs.existsSync(craftFile) || !fs.existsSync(batchFile)) return false;
+    try {
+      const { data: intf } = this.getInterfaceData();
+      const imported = new Set(
+        (Array.isArray(intf?.import) ? intf.import : [])
+          .map((item) => normalizeImportPath(item).toLowerCase())
+          .map((item) => item.replace(/^assets\//, ''))
+      );
+      const inlineBatch =
+        Array.isArray(intf?.task) && intf.task.some((t) => t && t.name === LEGACY_BATCH_TASK_NAME);
+      const batchImported =
+        inlineBatch || imported.has(`tasks/${LEGACY_BATCH_TASK_NAME}.json`.toLowerCase());
+      if (!batchImported) return false;
+      const craftData = this.readJson(craftFile);
+      const batchData = this.readJson(batchFile);
+      const craftTask = Array.isArray(craftData.task) ? craftData.task.find((t) => t.name === 'Crafting') : null;
+      const hasBatchTask =
+        Array.isArray(batchData.task) && batchData.task.some((t) => t.name === LEGACY_BATCH_TASK_NAME);
+      const oldCraft = !!craftTask && (!Array.isArray(craftTask.option) || craftTask.option.length === 0);
+      return hasBatchTask && oldCraft;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  getCurrentCraftingTask() {
+    const file = path.join(this.getTasksDir(), 'Crafting.json');
+    if (!fs.existsSync(file)) return null;
+    try {
+      const data = this.readJson(file);
+      return Array.isArray(data.task) ? data.task.find((t) => t.name === 'Crafting') || null : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  patchInterface() {
+    const file = this.resolveInterfaceFile();
+    if (!file) {
+      this.log.warn('未找到 interface.json，跳过自动更新补丁');
+      return { name: 'interface', skipped: true, reason: 'missing' };
+    }
+
+    const data = this.readJson(file);
+    if (isAutoUpdateDisabled(data)) {
+      this.log.info('自动更新已是非强制（version=' + data.version + '），跳过');
+      return { name: 'interface', skipped: true, reason: 'already-patched' };
+    }
+
+    const m = String(data.version || '').replace(/^v/i, '').match(/^(\d+\.\d+\.\d+)/);
+    if (!m) {
+      this.log.warn('无法识别版本号，跳过 interface 补丁:', data.version);
+      return { name: 'interface', skipped: true, reason: 'bad-version' };
+    }
+
+    this.backupFile(file);
+    const oldVersion = data.version;
+    const preNum = getPreReleaseNumber(data.version);
+    data.version = `v${m[1]}-custom.${preNum}`;
+    this.writeJson(file, data);
+    this.log.info(`自动更新已改为非强制: ${oldVersion} -> ${data.version}`);
+    return { name: 'interface', patched: true, oldVersion, newVersion: data.version };
+  }
+
+  patchItemTransfer() {
+    const file = path.join(this.getTasksDir(), 'ItemTransfer.json');
+    if (!fs.existsSync(file)) {
+      this.log.warn('未找到 tasks/ItemTransfer.json，跳过库存转移补丁');
+      return { name: 'itemtransfer', skipped: true, reason: 'missing' };
+    }
+
+    const data = this.readJson(file);
+    const task = Array.isArray(data.task) ? data.task[0] : null;
+    if (!task || !Array.isArray(task.option) || !data.option) {
+      this.log.warn('tasks/ItemTransfer.json 结构异常，跳过');
+      return { name: 'itemtransfer', skipped: true, reason: 'bad-structure' };
+    }
+
+    if (task.option.includes('AutoTeleport')) {
+      const existing = data.option.AutoTeleport;
+      const needUpdate =
+        existing &&
+        ((typeof existing.label === 'string' && existing.label.startsWith('$option.')) ||
+          (typeof existing.description === 'string' && !existing.description.includes('#C62828')));
+      if (needUpdate) {
+        this.backupFile(file);
+        data.option.AutoTeleport = AUTO_TELEPORT_OPTION;
+        this.writeJson(file, data);
+        this.log.info('已覆盖现有 AutoTeleport 配置并更新显示文案（修复 key 或颜色丢失）');
+        return { name: 'itemtransfer', patched: true };
+      }
+      this.log.info('ItemTransfer 已包含 AutoTeleport 选项，跳过');
+      return { name: 'itemtransfer', skipped: true, reason: 'already-patched' };
+    }
+
+    this.backupFile(file);
+    task.option.unshift('AutoTeleport');
+    data.option.AutoTeleport = AUTO_TELEPORT_OPTION;
+    this.writeJson(file, data);
+    this.log.info('已恢复 ItemTransfer 的 AutoTeleport 开关（默认关闭 = 移除强制传送）');
+    return { name: 'itemtransfer', patched: true };
+  }
+
+  patchNodes() {
+    const file = this.getNodesFile();
+    if (!file) {
+      this.log.warn('未找到 resource/pipeline/nodes.json，跳过 pipeline 补丁');
+      return { name: 'nodes', skipped: true, reason: 'missing' };
+    }
+
+    const data = this.readJson(file);
+    const itemTransfer = data.ItemTransfer;
+    if (!itemTransfer || !itemTransfer.next) {
+      this.log.warn('nodes.json 中未找到 ItemTransfer.next，跳过');
+      return { name: 'nodes', skipped: true, reason: 'bad-structure' };
+    }
+    if (!Array.isArray(itemTransfer.next) && typeof itemTransfer.next !== 'string') {
+      this.log.warn('nodes.json 中 ItemTransfer.next 结构异常，跳过');
+      return { name: 'nodes', skipped: true, reason: 'bad-structure' };
+    }
+
+    const alreadyPatched = Array.isArray(itemTransfer.next)
+      ? itemTransfer.next.includes('ItemTransferInBackpack')
+      : itemTransfer.next.includes('ItemTransferInBackpack');
+    if (alreadyPatched) {
+      this.log.info('ItemTransfer.next 已包含 ItemTransferInBackpack，跳过');
+      return { name: 'nodes', skipped: true, reason: 'already-patched' };
+    }
+
+    if (!data.ItemTransferInBackpack) {
+      this.log.warn('nodes.json 中未定义 ItemTransferInBackpack 节点，跳过插入（可能版本不匹配）');
+      return { name: 'nodes', skipped: true, reason: 'missing-node' };
+    }
+
+    if (Array.isArray(itemTransfer.next)) {
+      const idx = itemTransfer.next.indexOf('ItemTransferStart');
+      if (idx < 0) {
+        this.log.warn('ItemTransfer.next 中未找到 ItemTransferStart，跳过插入（可能版本不匹配）');
+        return { name: 'nodes', skipped: true, reason: 'missing-start' };
+      }
+      this.backupFile(file);
+      itemTransfer.next.splice(idx + 1, 0, 'ItemTransferInBackpack');
+    } else {
+      if (itemTransfer.next !== 'ItemTransferStart') {
+        this.log.warn('ItemTransfer.next 字符串不是 ItemTransferStart，跳过插入（可能版本不匹配）');
+        return { name: 'nodes', skipped: true, reason: 'missing-start' };
+      }
+      this.backupFile(file);
+      itemTransfer.next = ['ItemTransferStart', 'ItemTransferInBackpack'];
+    }
+    this.writeJson(file, data);
+    this.log.info('已为 ItemTransfer 增加直接进入背包的分支（配合 AutoTeleport=No 使用）');
+    return { name: 'nodes', patched: true };
+  }
+
+  revertInterface() {
+    const file = this.resolveInterfaceFile();
+    if (!file) {
+      this.log.warn('未找到 interface.json，无法撤销自动更新补丁');
+      return { name: 'interface-revert', skipped: true, reason: 'missing' };
+    }
+    const current = this.readJson(file);
+    if (!isAutoUpdateDisabled(current)) {
+      this.log.info('自动更新当前未被补丁禁用，跳过 interface 撤销');
+      return { name: 'interface-revert', skipped: true, reason: 'not-patched' };
+    }
+
+    // 不能恢复整份备份：其它补丁（旧版制作兼容、任务链启动）也会向 interface.json 追加 import。
+    // 只从最新的“尚未被禁用自动更新”的备份中取回 version 字段，保留其它修改。
+    const backups = this.listBackups(path.basename(file)).slice().reverse();
+    let originalVersion = null;
+    for (const backup of backups) {
+      try {
+        const data = this.readJson(backup.file);
+        if (data.version && !isAutoUpdateDisabled(data)) {
+          originalVersion = data.version;
+          break;
+        }
+      } catch (_) {
+        // 跳过损坏备份，继续找更早的有效备份
+      }
+    }
+    if (!originalVersion) {
+      this.log.warn('没有找到可用的 interface.json 原始版本备份，无法撤销自动更新补丁');
+      return { name: 'interface-revert', skipped: true, reason: 'no-backup' };
+    }
+    this.backupFile(file);
+    current.version = originalVersion;
+    this.writeJson(file, current);
+    this.log.info(`已撤销自动更新补丁（version 恢复为 ${originalVersion}，保留其它任务导入）`);
+    return { name: 'interface-revert', patched: true };
+  }
+
+  revertTeleport() {
+    const results = [];
+
+    const itemFile = path.join(this.getTasksDir(), 'ItemTransfer.json');
+    const itemBackup = this.findBackup('ItemTransfer.json');
+    if (itemBackup && fs.existsSync(itemFile)) {
+      fs.copyFileSync(itemBackup, itemFile);
+      this.log.info('已撤销库存转移 AutoTeleport 补丁（还原 tasks/ItemTransfer.json）');
+      results.push({ name: 'itemtransfer-revert', patched: true });
+    } else {
+      results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'no-backup-or-missing' });
+    }
+
+    const nodeFile = this.getNodesFile();
+    if (!nodeFile) {
+      results.push({ name: 'nodes-revert', skipped: true, reason: 'missing' });
+      return results;
+    }
+    try {
+      const data = this.readJson(nodeFile);
+      const next = data.ItemTransfer && data.ItemTransfer.next;
+      // 只有当初由本工具插入过分枝时才移除。若 MaaEnd 原版 ItemTransfer.next 本来就包含
+      // ItemTransferInBackpack，之前的 patchNodes 会跳过，此时撤销也必须保持原样。
+      const hadOriginalNextWithoutBranch = this.listBackups(path.basename(nodeFile))
+        .slice()
+        .reverse()
+        .some((backup) => {
+          try {
+            const backupNext = this.readJson(backup.file).ItemTransfer?.next;
+            const hasStart = Array.isArray(backupNext)
+              ? backupNext.includes('ItemTransferStart')
+              : backupNext === 'ItemTransferStart';
+            const hasBranch = Array.isArray(backupNext)
+              ? backupNext.includes('ItemTransferInBackpack')
+              : typeof backupNext === 'string' && backupNext.includes('ItemTransferInBackpack');
+            return hasStart && !hasBranch;
+          } catch (_) {
+            return false;
+          }
+        });
+      let changed = false;
+      if (hadOriginalNextWithoutBranch && Array.isArray(next)) {
+        const startIdx = next.indexOf('ItemTransferStart');
+        if (startIdx >= 0 && next[startIdx + 1] === 'ItemTransferInBackpack') {
+          next.splice(startIdx + 1, 1);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.backupFile(nodeFile);
+        this.writeJson(nodeFile, data);
+        this.log.info('已撤销 Pipeline 补丁（从 ItemTransfer.next 移除新增的 ItemTransferInBackpack 分支）');
+        results.push({ name: 'nodes-revert', patched: true });
+      } else {
+        results.push({ name: 'nodes-revert', skipped: true, reason: 'not-patched-or-missing' });
       }
     } catch (err) {
-      log.warn('读取备份失败，回退为启用全局快捷键:', err.message);
+      results.push({ name: 'nodes-revert', failed: true, reason: err.message });
     }
+
+    return results;
   }
 
-  data.settings.hotkeys.globalEnabled = true;
-  writeJson(file, data);
-  log.info('已恢复全局快捷键');
-  return { name: 'local-hotkey-revert', patched: true };
-}
-
-
-function main() {
-  log.info('MaaEnd 外置补丁工具');
-  log.info('目标目录:', ROOT);
-  if (!fs.existsSync(ROOT)) {
-    log.error('目录不存在:', ROOT);
-    process.exit(1);
+  getHotkeyConfigFile() {
+    const base = this.getBaseDir();
+    const candidates = [
+      path.join(this.root, 'config', 'mxu-MaaEnd.json'),
+      path.join(base, 'config', 'mxu-MaaEnd.json'),
+      path.join(this.root, 'config', 'mxu.json'),
+      path.join(base, 'config', 'mxu.json'),
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || null;
   }
 
-  const doRevertAutoUpdate = FLAGS.has('revert-auto-update');
-  const doRevertTeleport = FLAGS.has('revert-teleport');
-  const doRevertLocalHotkey = FLAGS.has('revert-local-hotkey');
+  patchLocalHotkey() {
+    const file = this.getHotkeyConfigFile();
+    if (!file) {
+      this.log.warn('未找到 MaaEnd 配置文件（config/mxu-MaaEnd.json），跳过快捷键补丁');
+      return { name: 'local-hotkey', skipped: true, reason: 'missing-config' };
+    }
+    const data = this.readJson(file);
+    if (!data.settings) data.settings = {};
+    if (!data.settings.hotkeys) {
+      // 不硬编码默认快捷键，只创建空对象并关闭全局快捷键
+      data.settings.hotkeys = {};
+    }
+    if (data.settings.hotkeys.globalEnabled === false) {
+      this.log.info('快捷键已设为仅 MaaEnd 前台生效，跳过');
+      return { name: 'local-hotkey', skipped: true, reason: 'already-patched' };
+    }
+    this.backupFile(file);
+    data.settings.hotkeys.globalEnabled = false;
+    this.writeJson(file, data);
+    this.log.info('已将快捷键改为仅 MaaEnd 前台生效（关闭全局快捷键）');
+    return { name: 'local-hotkey', patched: true };
+  }
 
-  if (doRevertAutoUpdate || doRevertTeleport || doRevertLocalHotkey) {
-    const results = [];
-    if (doRevertAutoUpdate) results.push(revertInterface());
-    if (doRevertTeleport) results.push(...revertTeleport());
-    if (doRevertLocalHotkey) results.push(revertLocalHotkey());
-    log.info('---- 撤销结果 ----');
-    for (const r of results) {
-      if (r.failed) {
-        log.info(`[失败] ${r.name} (${r.reason || '未知错误'})`);
-      } else if (r.patched || r.patched > 0) {
-        log.info(`[已撤销] ${r.name}`);
-      } else {
-        log.info(`[跳过] ${r.name} (${r.reason || '无需修改'})`);
+  revertLocalHotkey() {
+    const file = this.getHotkeyConfigFile();
+    if (!file) {
+      this.log.warn('未找到 MaaEnd 配置文件，无法撤销快捷键补丁');
+      return { name: 'local-hotkey-revert', skipped: true, reason: 'missing-config' };
+    }
+    const data = this.readJson(file);
+    if (!data.settings || !data.settings.hotkeys || data.settings.hotkeys.globalEnabled !== false) {
+      this.log.info('快捷键当前不是仅 MaaEnd 前台模式，跳过');
+      return { name: 'local-hotkey-revert', skipped: true, reason: 'not-patched' };
+    }
+
+    // 先查找“原始（globalEnabled 不为 false）”备份，再备份当前文件；
+    // 否则刚创建的备份会包含已补丁状态，被误当作原始配置恢复，导致撤销实际无效。
+    const backups = this.listBackups(path.basename(file)).slice().reverse();
+    let originalHotkeys = null;
+    for (const backup of backups) {
+      try {
+        const backupData = this.readJson(backup.file);
+        if (
+          backupData.settings &&
+          backupData.settings.hotkeys &&
+          typeof backupData.settings.hotkeys === 'object' &&
+          backupData.settings.hotkeys.globalEnabled !== false
+        ) {
+          originalHotkeys = backupData.settings.hotkeys;
+          break;
+        }
+      } catch (err) {
+        this.log.warn('读取快捷键备份失败，继续查找更早备份:', err.message);
       }
     }
-    if (results.some((r) => r.failed)) process.exit(1);
-    return;
-  }
 
-  const hasFeatureFlags =
-    FLAGS.has('auto-update') ||
-    FLAGS.has('teleport') ||
-    FLAGS.has('local-hotkey') ||
-    FLAGS.has('all');
-  const defaultApply = !hasFeatureFlags;
-  const doAutoUpdate = FLAGS.has('all') || defaultApply || FLAGS.has('auto-update');
-  const doTeleport = FLAGS.has('all') || defaultApply || FLAGS.has('teleport');
-  // 以下功能默认不随“无参数”应用，只有显式指定或 --all 时才修改
-  const doLocalHotkey = FLAGS.has('all') || FLAGS.has('local-hotkey');
-
-  const results = [];
-  if (doAutoUpdate) {
-    results.push(patchInterface());
-  }
-  if (doTeleport) {
-    results.push(patchItemTransfer());
-    results.push(patchNodes());
-  }
-  if (doLocalHotkey) {
-    results.push(patchLocalHotkey());
-  }
-
-  if (results.length === 0) {
-    log.warn('未选择任何补丁功能。可用参数: --auto-update, --teleport, --local-hotkey, --all');
-    return;
-  }
-
-  const patched = results.filter((r) => r.patched);
-  const failed = results.filter((r) => r.failed);
-  log.info('---- 补丁结果 ----');
-  for (const r of results) {
-    if (r.failed) {
-      log.info(`[失败] ${r.name} (${r.reason || '未知错误'})`);
-    } else if (r.patched || r.patched > 0) {
-      log.info(`[已应用] ${r.name}`);
+    this.backupFile(file);
+    if (originalHotkeys) {
+      data.settings.hotkeys = originalHotkeys;
+      this.writeJson(file, data);
+      this.log.info('已从备份恢复原始快捷键设置');
     } else {
-      log.info(`[跳过] ${r.name} (${r.reason || '无需修改'})`);
+      data.settings.hotkeys.globalEnabled = true;
+      this.writeJson(file, data);
+      this.log.info('未找到包含原始快捷键配置的备份，已恢复全局快捷键');
     }
+    return { name: 'local-hotkey-revert', patched: true };
   }
 
-  if (failed.length > 0) {
-    log.info('存在失败的补丁，请根据上方提示处理。');
-    process.exit(1);
+  patchLegacyCrafting() {
+    if (this.isNativeLegacySupported()) {
+      this.log.info('当前 MaaEnd 已原生包含旧版简易制作与批量简易制作，跳过旧版制作兼容补丁');
+      return { name: 'legacy-crafting', skipped: true, reason: 'already-supported' };
+    }
+    const { file: interfaceFile } = this.getInterfaceData();
+    if (!interfaceFile) {
+      this.log.warn('未找到 interface.json，跳过旧版制作兼容补丁');
+      return { name: 'legacy-crafting', skipped: true, reason: 'missing-interface' };
+    }
+    const nodesFile = this.getNodesFile();
+    const pipelineDir = path.join(this.getResourceDir(), 'pipeline');
+    if (!nodesFile && !fs.existsSync(pipelineDir)) {
+      this.log.warn('未找到可用的 resource/pipeline，跳过旧版制作兼容补丁');
+      return { name: 'legacy-crafting', skipped: true, reason: 'missing-pipeline' };
+    }
+
+    const currentCraftingTask = this.getCurrentCraftingTask();
+    const controllers = currentCraftingTask && currentCraftingTask.controller;
+    const group = currentCraftingTask && currentCraftingTask.group;
+    const availableNodes = this.collectAvailablePipelineNodes();
+    const hasInCrafting = availableNodes.has('InCrafting');
+    const modernRewardFlow = availableNodes.has('SceneNoticeRewardsConfirmWithAnchor');
+
+    const tasksData = buildLegacyTasks(controllers, group);
+    const nodes = {
+      ...buildLegacyCraftingNodes({ modernRewardFlow }),
+      ...buildLegacyBatchNodes({ hasInCrafting, modernRewardFlow }),
+    };
+    const adbOverrides = buildLegacyBatchAdbOverrides();
+    const taskFile = path.join(this.getTasksDir(), LEGACY_TASK_FILE);
+    const importPath = normalizeImportPath(path.relative(path.dirname(interfaceFile), taskFile));
+
+    const nodeInstall = this.installPipelineNodes(nodes, LEGACY_PIPELINE_FILE);
+    if (!nodeInstall.ok) {
+      this.log.warn('未能写入旧版制作 Pipeline，跳过旧版制作兼容补丁');
+      return { name: 'legacy-crafting', skipped: true, reason: nodeInstall.reason || 'pipeline-write-failed' };
+    }
+    let changed = nodeInstall.changed;
+    changed = this.writeFileIfChanged(taskFile, writeJsonText(taskFile, tasksData)) || changed;
+    changed = this.ensureInterfaceImports([importPath]) || changed;
+
+    let adbChanged = false;
+    let adbKeys = [];
+    if (hasInCrafting) {
+      adbKeys = Object.keys(adbOverrides);
+      const adbInstall = this.installAdbOverrides(adbOverrides, LEGACY_ADB_PIPELINE_FILE);
+      adbChanged = !!adbInstall.changed;
+      changed = changed || adbChanged;
+    }
+
+    if (!changed) {
+      this.log.info('旧版简易制作与批量简易制作已存在且为最新，跳过');
+      return { name: 'legacy-crafting', skipped: true, reason: 'already-patched' };
+    }
+    this.log.info('已恢复旧版通用简易制作与批量简易制作任务（新版 Crafting 保持不变，可同时使用）');
+    return { name: 'legacy-crafting', patched: true, mode: nodeInstall.mode, adbKeys };
   }
 
-  if (patched.length > 0) {
-    log.info('补丁应用完成。如果之后 MaaEnd 更新覆盖了这些文件，请重新运行本工具。');
-  } else {
-    log.info('所选补丁均已是最新状态，无需修改。');
+  revertLegacyCrafting() {
+    const { file: interfaceFile } = this.getInterfaceData();
+    if (!interfaceFile) {
+      this.log.warn('未找到 interface.json，跳过旧版制作兼容撤销');
+      return { name: 'legacy-crafting-revert', skipped: true, reason: 'missing-interface' };
+    }
+    const taskFile = path.join(this.getTasksDir(), LEGACY_TASK_FILE);
+    const importPath = normalizeImportPath(path.relative(path.dirname(interfaceFile), taskFile));
+    let changed = this.removeInterfaceImports([importPath]);
+    if (fs.existsSync(taskFile)) {
+      fs.unlinkSync(taskFile);
+      changed = true;
+    }
+    const nodeNames = [
+      ...Object.keys(buildLegacyCraftingNodes({ modernRewardFlow: true })),
+      ...Object.keys(buildLegacyCraftingNodes({ modernRewardFlow: false })),
+      ...Object.keys(buildLegacyBatchNodes({ hasInCrafting: true, modernRewardFlow: true })),
+      ...Object.keys(buildLegacyBatchNodes({ hasInCrafting: true, modernRewardFlow: false })),
+      ...Object.keys(buildLegacyBatchNodes({ hasInCrafting: false, modernRewardFlow: true })),
+      ...Object.keys(buildLegacyBatchNodes({ hasInCrafting: false, modernRewardFlow: false })),
+    ];
+    const uniqueNodeNames = [...new Set(nodeNames)];
+    changed = this.removePipelineNodes(uniqueNodeNames, LEGACY_PIPELINE_FILE) || changed;
+    changed =
+      this.removeAdbOverrides(Object.keys(buildLegacyBatchAdbOverrides()), LEGACY_ADB_PIPELINE_FILE) || changed;
+    if (!changed) {
+      this.log.info('未发现旧版制作兼容补丁，跳过');
+      return { name: 'legacy-crafting-revert', skipped: true, reason: 'not-patched' };
+    }
+    this.log.info('已撤销旧版制作兼容补丁（移除旧版任务导入与相关节点，新版 Crafting 不受影响）');
+    return { name: 'legacy-crafting-revert', patched: true };
+  }
+
+  getLaunchPretaskInfo() {
+    const tasksDir = this.getTasksDir();
+    const pcFile = path.join(tasksDir, 'pretasks', 'LaunchGamePC.json');
+    const cloudFile = path.join(tasksDir, 'pretasks', 'LaunchCloudWeb.json');
+    let pcAvailable = false;
+    let cloudAvailable = false;
+    let regions = DEFAULT_PC_REGIONS.slice();
+    let defaultRegion = 'CN';
+    if (fs.existsSync(pcFile)) {
+      try {
+        const data = this.readJson(pcFile);
+        if (data.pretask) {
+          pcAvailable = true;
+          const def = data.option && data.option.LaunchGamePCRegion;
+          if (def && Array.isArray(def.cases) && def.cases.length > 0) {
+            regions = normalizeRegions(def.cases);
+            if (def.default_case) defaultRegion = def.default_case;
+          }
+        }
+      } catch (err) {
+        this.log.warn('读取 LaunchGamePC 预任务定义失败:', err.message);
+      }
+    }
+    if (fs.existsSync(cloudFile)) {
+      try {
+        const data = this.readJson(cloudFile);
+        if (data.pretask) cloudAvailable = true;
+      } catch (err) {
+        this.log.warn('读取 LaunchCloudWeb 预任务定义失败:', err.message);
+      }
+    }
+    return { pcAvailable, cloudAvailable, regions, defaultRegion };
+  }
+
+  patchLaunchOrder() {
+    const { file: interfaceFile, data: interfaceData } = this.getInterfaceData();
+    if (!interfaceFile || !interfaceData) {
+      this.log.warn('未找到 interface.json，跳过任务链启动补丁');
+      return { name: 'launch-order', skipped: true, reason: 'missing-interface' };
+    }
+    const info = this.getLaunchPretaskInfo();
+    if (!info.pcAvailable && !info.cloudAvailable) {
+      this.log.warn('当前 MaaEnd 未找到 LaunchGamePC / LaunchCloudWeb 预任务，跳过任务链启动补丁（可能版本过旧）');
+      return { name: 'launch-order', skipped: true, reason: 'unsupported-version' };
+    }
+    const nodesFile = this.getNodesFile();
+    const pipelineDir = path.join(this.getResourceDir(), 'pipeline');
+    if (!nodesFile && !fs.existsSync(pipelineDir)) {
+      this.log.warn('未找到可用的 resource/pipeline，跳过任务链启动补丁');
+      return { name: 'launch-order', skipped: true, reason: 'missing-pipeline' };
+    }
+
+    const controllers = Array.isArray(interfaceData.controller) ? interfaceData.controller : [];
+    const pcController = controllers.find((c) => c && c.name === 'Win32-Front');
+    const cloudController = controllers.find((c) => c && c.name === 'CloudWeb');
+    const pcAvailable = info.pcAvailable && !!pcController;
+    const cloudAvailable = info.cloudAvailable && !!cloudController;
+    if (!pcAvailable && !cloudAvailable) {
+      this.log.warn('interface.json 缺少 Win32-Front / CloudWeb 控制器，跳过任务链启动补丁');
+      return { name: 'launch-order', skipped: true, reason: 'missing-controller' };
+    }
+    const nodes = buildLaunchNodes({
+      pcAvailable,
+      cloudAvailable,
+      regions: info.regions,
+      defaultRegion: info.defaultRegion,
+      pcController,
+      cloudController,
+    });
+    const tasksData = buildLaunchTasks({ pcAvailable, cloudAvailable });
+    if (pcAvailable) {
+      tasksData.option = {
+        [LAUNCH_REGION_OPTION]: buildLaunchRegionOption(info.regions, info.defaultRegion),
+      };
+    }
+    const resourceDir = this.getResourceDir();
+    const taskFile = path.join(this.getTasksDir(), LAUNCH_TASK_FILE);
+    const helperFile = path.join(resourceDir, LAUNCH_HELPER_FILE);
+    const importPath = normalizeImportPath(path.relative(path.dirname(interfaceFile), taskFile));
+
+    const nodeInstall = this.installPipelineNodes(nodes, LAUNCH_PIPELINE_FILE);
+    if (!nodeInstall.ok) {
+      this.log.warn('未能写入任务链启动 Pipeline，跳过任务链启动补丁');
+      return { name: 'launch-order', skipped: true, reason: nodeInstall.reason || 'pipeline-write-failed' };
+    }
+    let changed = nodeInstall.changed;
+    changed = this.writeFileIfChanged(taskFile, writeJsonText(taskFile, tasksData)) || changed;
+    changed = this.writeFileIfChanged(helperFile, '\uFEFF' + buildLaunchHelperScript()) || changed;
+    changed = this.ensureInterfaceImports([importPath]) || changed;
+
+    if (!changed) {
+      this.log.info('任务链启动任务已存在且为最新，跳过');
+      return { name: 'launch-order', skipped: true, reason: 'already-patched' };
+    }
+    this.log.info('已添加可放在任务链任意位置的启动游戏任务（原置顶预任务保留用于首次连接控制器）');
+    return { name: 'launch-order', patched: true, mode: nodeInstall.mode };
+  }
+
+  revertLaunchOrder() {
+    const { file: interfaceFile } = this.getInterfaceData();
+    if (!interfaceFile) {
+      this.log.warn('未找到 interface.json，跳过任务链启动撤销');
+      return { name: 'launch-order-revert', skipped: true, reason: 'missing-interface' };
+    }
+    const taskFile = path.join(this.getTasksDir(), LAUNCH_TASK_FILE);
+    const helperFile = path.join(this.getResourceDir(), LAUNCH_HELPER_FILE);
+    const importPath = normalizeImportPath(path.relative(path.dirname(interfaceFile), taskFile));
+    let changed = this.removeInterfaceImports([importPath]);
+    for (const file of [taskFile, helperFile]) {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        changed = true;
+      }
+    }
+    const nodeNames = Object.keys(buildLaunchNodes({ pcAvailable: true, cloudAvailable: true }));
+    changed = this.removePipelineNodes(nodeNames, LAUNCH_PIPELINE_FILE) || changed;
+    if (!changed) {
+      this.log.info('未发现任务链启动补丁，跳过');
+      return { name: 'launch-order-revert', skipped: true, reason: 'not-patched' };
+    }
+    this.log.info('已撤销任务链启动补丁（原置顶预任务保持不变）');
+    return { name: 'launch-order-revert', patched: true };
   }
 }
 
-main();
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  let rootArg = null;
+  const flags = [];
+  let help = false;
+  for (const rawArg of argv) {
+    const arg = String(rawArg);
+    if (arg === '--help' || arg === '-h' || arg === '/?') {
+      help = true;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      const name = arg.slice(2).toLowerCase();
+      if (!KNOWN_FLAGS.has(name)) throw new Error(`未知参数: ${arg}`);
+      flags.push(name);
+      continue;
+    }
+    if (arg.startsWith('-') && arg !== '-') throw new Error(`未知参数: ${arg}`);
+    if (rootArg !== null) throw new Error(`只能指定一个 MaaEnd 目录，多余参数: ${arg}`);
+    rootArg = arg;
+  }
+  return {
+    root: rootArg !== null ? path.resolve(rootArg) : DEFAULT_ROOT,
+    flags: new Set(flags),
+    help,
+  };
+}
+
+function printUsage(logger = log) {
+  logger.info(
+    [
+      '用法: node maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
+      '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --unblock-files  --all',
+      '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting',
+      '不带功能参数时默认应用 auto-update、teleport、launch-order、legacy-crafting，并清除 Windows 下载来源阻止标记（local-hotkey 需显式指定）。',
+      '仅解除 Windows 文件阻止标记可单独运行: node maaend-patcher.js [MaaEnd安装目录] --unblock-files',
+    ].join('\n')
+  );
+}
+
+function safeInvoke(fn, fallbackName, logger) {
+  try {
+    return fn();
+  } catch (err) {
+    logger.error(`[${fallbackName}] 执行失败: ${err && err.message ? err.message : err}`);
+    return { name: fallbackName, failed: true, reason: err && err.message ? err.message : String(err) };
+  }
+}
+
+function runCli(argv, options = {}) {
+  const logger = options.logger || log;
+  let parsed;
+  try {
+    parsed = parseArgs(argv);
+  } catch (err) {
+    logger.error(err.message);
+    printUsage(logger);
+    return 1;
+  }
+  if (parsed.help) {
+    printUsage(logger);
+    return 0;
+  }
+
+  const flags = parsed.flags;
+  const applyRequested = [...flags].some((f) => APPLY_FEATURE_FLAGS.includes(f));
+  const revertRequested = [...flags].some((f) => REVERT_FEATURE_FLAGS.includes(f));
+  const wantAll = flags.has('all');
+  const applyByFlag = {
+    'auto-update': wantAll || flags.has('auto-update'),
+    teleport: wantAll || flags.has('teleport'),
+    'local-hotkey': wantAll || flags.has('local-hotkey'),
+    'launch-order': wantAll || flags.has('launch-order'),
+    'legacy-crafting': wantAll || flags.has('legacy-crafting'),
+    'unblock-files': wantAll || flags.has('unblock-files'),
+  };
+  if (!applyRequested && !revertRequested) {
+    // 无功能参数：默认应用建议补丁（local-hotkey 仍需显式启用）。
+    applyByFlag['auto-update'] = true;
+    applyByFlag.teleport = true;
+    applyByFlag['launch-order'] = true;
+    applyByFlag['legacy-crafting'] = true;
+    applyByFlag['unblock-files'] = true;
+  }
+  const revertByFlag = {
+    'revert-auto-update': 'auto-update',
+    'revert-teleport': 'teleport',
+    'revert-local-hotkey': 'local-hotkey',
+    'revert-launch-order': 'launch-order',
+    'revert-legacy-crafting': 'legacy-crafting',
+  };
+  const revertedFeatures = new Set();
+  for (const [flag, feature] of Object.entries(revertByFlag)) {
+    if (!flags.has(flag)) continue;
+    if (applyByFlag[feature]) {
+      logger.error(`不能同时应用和撤销同一功能（${feature}）。`);
+      return 1;
+    }
+    revertedFeatures.add(feature);
+  }
+
+  const root = parsed.root;
+  logger.info('MaaEnd 外置补丁工具');
+  logger.info('目标目录:', root);
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    logger.error('目录不存在:', root);
+    return 1;
+  }
+
+  const patcher = new Patcher(root, { logger });
+
+  const results = [];
+  const appendResult = (result) => {
+    if (Array.isArray(result)) results.push(...result);
+    else results.push(result);
+  };
+
+  // GUI 同步时可能一次传入“应用某几项 + 撤销另几项”，逐项执行并保留全部结果。
+  if (revertRequested) {
+    const tasks = [
+      ['revert-auto-update', 'interface-revert', () => patcher.revertInterface()],
+      ['revert-teleport', 'teleport-revert', () => patcher.revertTeleport()],
+      ['revert-local-hotkey', 'local-hotkey-revert', () => patcher.revertLocalHotkey()],
+      ['revert-launch-order', 'launch-order-revert', () => patcher.revertLaunchOrder()],
+      ['revert-legacy-crafting', 'legacy-crafting-revert', () => patcher.revertLegacyCrafting()],
+    ];
+    for (const [flag, fallback, fn] of tasks) {
+      if (!flags.has(flag)) continue;
+      appendResult(safeInvoke(fn, fallback, logger));
+    }
+
+    logger.info('---- 撤销结果 ----');
+    for (const r of results) {
+      if (r.failed) {
+        logger.info(`[失败] ${r.name} (${r.reason || '未知错误'})`);
+      } else if (r.patched || r.patched > 0) {
+        logger.info(`[已撤销] ${r.name}`);
+      } else {
+        logger.info(`[跳过] ${r.name} (${r.reason || '无需修改'})`);
+      }
+    }
+  }
+
+  const applyResults = [];
+  const apply = (fallback, fn) => applyResults.push(safeInvoke(fn, fallback, logger));
+  if (applyByFlag['unblock-files']) {
+    apply('unblock-files', () => {
+      const stats = unblockZoneIdentifiers(root, { logger });
+      if (stats.failed > 0) {
+        logger.warn(
+          `有 ${stats.failed} 个文件的 Windows 下载来源阻止标记无法清除，例如：${
+            stats.failures[0] ? `${stats.failures[0].path}（${stats.failures[0].error}）` : '未知路径'
+          }`
+        );
+        return {
+          name: 'unblock-files',
+          failed: true,
+          reason: `failed to unblock ${stats.failed} file(s)`,
+        };
+      }
+      return {
+        name: 'unblock-files',
+        patched: stats.removed > 0,
+        skipped: stats.removed === 0,
+        reason: stats.removed === 0 ? 'no-zone-identifier' : undefined,
+        removed: stats.removed,
+      };
+    });
+  }
+  if (applyByFlag['auto-update']) apply('interface', () => patcher.patchInterface());
+  if (applyByFlag.teleport) {
+    apply('itemtransfer', () => patcher.patchItemTransfer());
+    apply('nodes', () => patcher.patchNodes());
+  }
+  if (applyByFlag['launch-order']) apply('launch-order', () => patcher.patchLaunchOrder());
+  if (applyByFlag['legacy-crafting']) apply('legacy-crafting', () => patcher.patchLegacyCrafting());
+  if (applyByFlag['local-hotkey']) apply('local-hotkey', () => patcher.patchLocalHotkey());
+
+  if (applyResults.length > 0) {
+    logger.info('---- 补丁结果 ----');
+    for (const r of applyResults) {
+      if (r.failed) {
+        logger.info(`[失败] ${r.name} (${r.reason || '未知错误'})`);
+      } else if (r.patched || r.patched > 0) {
+        logger.info(`[已应用] ${r.name}`);
+      } else {
+        logger.info(`[跳过] ${r.name} (${r.reason || '无需修改'})`);
+      }
+    }
+  }
+
+  const allResults = [...results, ...applyResults];
+  const patched = applyResults.filter((r) => r.patched);
+  const failed = allResults.filter((r) => r.failed);
+  if (failed.length > 0) {
+    logger.error('存在失败的操作，请根据上方提示处理。');
+    return 1;
+  }
+  if (revertRequested && !applyRequested) return 0;
+  if (patched.length > 0 || revertRequested) {
+    logger.info('补丁应用完成。如果之后 MaaEnd 更新覆盖了这些文件，请重新运行本工具。');
+  } else {
+    logger.info('所选补丁均已是最新状态，无需修改。');
+  }
+  return 0;
+}
+
+if (require.main === module) {
+  process.exitCode = runCli(process.argv.slice(2));
+}
+
+module.exports = {
+  // 核心类与 CLI
+  Patcher,
+  runCli,
+  parseArgs,
+  // 基础解析/读写
+  parseJsonc,
+  readJsonText,
+  writeJsonText,
+  unblockZoneIdentifiers,
+  isAutoUpdateDisabled,
+  getPreReleaseNumber,
+  // 制作相关生成器
+  buildLegacyCraftingNodes,
+  buildLegacyBatchNodes,
+  buildLegacyBatchAdbOverrides,
+  buildLegacyTasks,
+  // 启动相关生成器
+  buildLaunchNodes,
+  buildLaunchRegionOption,
+  buildLaunchTasks,
+  buildLaunchHelperScript,
+  launchPcArgs,
+  launchCloudArgs,
+  normalizeRegions,
+  // 常量
+  AUTO_TELEPORT_OPTION,
+  LEGACY_TASK_FILE,
+  LEGACY_PIPELINE_FILE,
+  LEGACY_ADB_PIPELINE_FILE,
+  LEGACY_CRAFT_PREFIX,
+  LEGACY_BATCH_PREFIX,
+  LEGACY_CRAFT_TASK_NAME,
+  LEGACY_BATCH_TASK_NAME,
+  LAUNCH_TASK_FILE,
+  LAUNCH_PIPELINE_FILE,
+  LAUNCH_HELPER_FILE,
+  LAUNCH_PC_PREFIX,
+  LAUNCH_CLOUD_PREFIX,
+  LAUNCH_REGION_OPTION,
+  KNOWN_FLAGS,
+};
