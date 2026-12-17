@@ -197,6 +197,39 @@ function Clear-StoredCdkForRoot {
     return (Write-PatcherSettings -Settings $settings)
 }
 
+function Initialize-GuiInstanceLock {
+    try {
+        $settingsDir = Split-Path -Parent (Get-PatcherSettingsPath)
+        if (-not (Test-DirectoryPath $settingsDir)) {
+            New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+        }
+        $lockPath = Join-Path $settingsDir 'gui.lock'
+        # FileShare.None 在当前进程存活期间保持独占；进程退出/崩溃时由系统自动释放。
+        $script:GuiLockStream = [IO.File]::Open(
+            $lockPath,
+            [IO.FileMode]::OpenOrCreate,
+            [IO.FileAccess]::ReadWrite,
+            [IO.FileShare]::None
+        )
+        return $true
+    } catch [System.IO.IOException] {
+        $code = $_.Exception.HResult -band 0xFFFF
+        if ($code -eq 32 -or $code -eq 33) {
+            [System.Windows.Forms.MessageBox]::Show(
+                'MaaEnd 补丁工具已经在运行，请切换到已打开的窗口。',
+                'MaaEnd 补丁工具',
+                'OK',
+                'Information'
+            ) | Out-Null
+            return $false
+        }
+        # 其它 IO 异常（例如权限/磁盘问题）不应阻止工具启动，允许 fail-open。
+        return $true
+    } catch {
+        return $true
+    }
+}
+
 # 备份文件 -> 目标相对路径（用于还原）
 $script:BackupTargetMap = @{
     'interface.json'    = 'interface.json'
@@ -1315,6 +1348,8 @@ function Get-ValidRootFromUi {
 }
 
 # ---------- 构建主窗体 ----------
+if (-not (Initialize-GuiInstanceLock)) { exit }
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'MaaEnd 补丁管理工具'
 $form.Size = New-Object System.Drawing.Size(720, 728)
@@ -1862,6 +1897,10 @@ $form.Add_Shown({
 $form.Add_FormClosing({
     if ($script:autoTimer) {
         $script:autoTimer.Stop()
+    }
+    if ($script:GuiLockStream) {
+        try { $script:GuiLockStream.Dispose() } catch { }
+        $script:GuiLockStream = $null
     }
 })
 
