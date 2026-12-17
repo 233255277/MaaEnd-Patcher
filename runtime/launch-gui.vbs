@@ -7,6 +7,10 @@ Set shell = CreateObject("WScript.Shell")
 runtimeDir = fso.GetParentFolderName(WScript.ScriptFullName)
 rootDir = fso.GetParentFolderName(runtimeDir)
 guiPath = runtimeDir & "\MaaEndPatcherGUI.dat"
+If Not fso.FileExists(guiPath) Then
+    MsgBox "MaaEnd Patcher: runtime file MaaEndPatcherGUI.dat is missing. Please extract the complete release package again.", vbCritical, "MaaEnd Patcher"
+    WScript.Quit 1
+End If
 
 Set env = shell.Environment("PROCESS")
 env("MAAEND_PATCHER_HOME") = rootDir

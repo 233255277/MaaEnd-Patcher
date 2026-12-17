@@ -10,10 +10,11 @@ static class Launcher
     {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         string helper = Path.Combine(baseDir, "runtime", "launch-gui.vbs");
-        if (!File.Exists(helper))
+        string guiData = Path.Combine(baseDir, "runtime", "MaaEndPatcherGUI.dat");
+        if (!File.Exists(helper) || !File.Exists(guiData))
         {
             MessageBox.Show(
-                "找不到启动组件：runtime\\launch-gui.vbs\n请重新解压完整的发布包后再试。",
+                "找不到启动组件：runtime\\launch-gui.vbs 或 runtime\\MaaEndPatcherGUI.dat\n请重新解压完整的发布包后再试。",
                 "MaaEnd 补丁工具",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error

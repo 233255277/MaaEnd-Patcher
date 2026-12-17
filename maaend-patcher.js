@@ -62,6 +62,7 @@ const APPLY_FEATURE_FLAGS = [
   'local-hotkey',
   'launch-order',
   'legacy-crafting',
+  'zipline-always',
   'unblock-files',
   'all',
 ];
@@ -71,6 +72,7 @@ const REVERT_FEATURE_FLAGS = [
   'revert-local-hotkey',
   'revert-launch-order',
   'revert-legacy-crafting',
+  'revert-zipline-always',
 ];
 const KNOWN_FLAGS = new Set([...APPLY_FEATURE_FLAGS, ...REVERT_FEATURE_FLAGS, 'help']);
 
@@ -285,7 +287,10 @@ function isAutoUpdateDisabled(interfaceData) {
   const prerelease = m[2] || '';
   if (!prerelease) return false;
   const tags = prerelease.split('.');
-  const updateable = tags.some((t) => t === 'beta' || t === 'rc');
+  const updateable = tags.some((t) => {
+    const lower = t.toLowerCase();
+    return lower === 'beta' || lower === 'rc';
+  });
   return !updateable;
 }
 
@@ -347,6 +352,73 @@ function versionStatusLabel(status) {
   if (status === 'beta') return '公测版';
   if (status === 'debug') return '调试版';
   return status;
+}
+
+function deepEqualJson(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    return a.every((item, index) => deepEqualJson(item, b[index]));
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every(
+    (key) => Object.prototype.hasOwnProperty.call(b, key) && deepEqualJson(a[key], b[key])
+  );
+}
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+// 用备份内容推断“若当初应用传送补丁，文件应是什么样”，用于撤销前确认当前文件仍处于补丁状态。
+function simulateTeleportItemPatch(source) {
+  try {
+    const data = cloneJson(source);
+    const task = Array.isArray(data.task) ? data.task[0] : null;
+    if (!task || !Array.isArray(task.option) || !data.option) return null;
+    if (task.option.includes('AutoTeleport')) {
+      const existing = data.option.AutoTeleport;
+      const needUpdate =
+        existing &&
+        ((typeof existing.label === 'string' && existing.label.startsWith('$option.')) ||
+          (typeof existing.description === 'string' && !existing.description.includes('#C62828')));
+      if (needUpdate) data.option.AutoTeleport = cloneJson(AUTO_TELEPORT_OPTION);
+      return data;
+    }
+    task.option.unshift('AutoTeleport');
+    data.option.AutoTeleport = cloneJson(AUTO_TELEPORT_OPTION);
+    return data;
+  } catch (_) {
+    return null;
+  }
+}
+
+function simulateTeleportNodesPatch(source) {
+  try {
+    const data = cloneJson(source);
+    const itemTransfer = data.ItemTransfer;
+    if (!itemTransfer || !itemTransfer.next || !data.ItemTransferInBackpack) return null;
+    const next = itemTransfer.next;
+    const alreadyPatched = Array.isArray(next)
+      ? next.includes('ItemTransferInBackpack')
+      : typeof next === 'string' && next.includes('ItemTransferInBackpack');
+    if (alreadyPatched) return data;
+    if (Array.isArray(next)) {
+      const idx = next.indexOf('ItemTransferStart');
+      if (idx < 0) return null;
+      next.splice(idx + 1, 0, 'ItemTransferInBackpack');
+      return data;
+    }
+    if (next !== 'ItemTransferStart') return null;
+    itemTransfer.next = ['ItemTransferStart', 'ItemTransferInBackpack'];
+    return data;
+  } catch (_) {
+    return null;
+  }
 }
 
 const AUTO_TELEPORT_OPTION = {
@@ -882,7 +954,7 @@ class Patcher {
       return {
         sourceVersion: typeof data.sourceVersion === 'string' ? data.sourceVersion : '',
         baseVersion: typeof data.baseVersion === 'string' ? data.baseVersion : '',
-        preNum: Number.isInteger(data.preNum) && data.preNum > 0 ? data.preNum : 1,
+        preNum: Number.isInteger(data.preNum) && data.preNum >= 0 ? data.preNum : 1,
         status: typeof data.status === 'string' ? data.status : '',
         currentVersion: typeof data.currentVersion === 'string' ? data.currentVersion : '',
       };
@@ -892,17 +964,14 @@ class Patcher {
   }
 
   writeVersionMeta(meta) {
-    try {
-      const metaFile = this.getVersionMetaFile();
-      fs.mkdirSync(path.dirname(metaFile), { recursive: true });
-      this.writeJson(metaFile, meta);
-    } catch (err) {
-      this.log.warn('写入版本状态记录失败（仍会修改版本号）:', err.message);
-    }
+    const metaFile = this.getVersionMetaFile();
+    fs.mkdirSync(path.dirname(metaFile), { recursive: true });
+    this.writeJson(metaFile, meta);
   }
 
   findStatusSourceVersion(file, baseVersion) {
     const backups = this.listBackups(path.basename(file)).slice().reverse();
+    let stableCandidate = null;
     for (const backup of backups) {
       try {
         const data = this.readJson(backup.file);
@@ -915,13 +984,14 @@ class Patcher {
             .split('.')
             .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc')
         ) {
-          return String(data.version);
+          if (parsed.prerelease) return String(data.version);
+          if (!stableCandidate) stableCandidate = String(data.version);
         }
       } catch (_) {
         // 跳过损坏备份
       }
     }
-    return `v${baseVersion}`;
+    return stableCandidate || `v${baseVersion}`;
   }
 
   switchVersionStatus(status) {
@@ -950,7 +1020,9 @@ class Patcher {
       meta &&
       !(
         meta.baseVersion === base &&
-        (meta.currentVersion === currentVersion || meta.sourceVersion === currentVersion)
+        (meta.currentVersion === currentVersion ||
+          meta.sourceVersion === currentVersion ||
+          currentStatus === 'debug')
       )
     ) {
       meta = null;
@@ -960,7 +1032,7 @@ class Patcher {
     let preNum;
     if (meta) {
       sourceVersion = meta.sourceVersion || currentVersion;
-      preNum = meta.preNum || getPreReleaseNumber(sourceVersion);
+      preNum = Number.isInteger(meta.preNum) ? meta.preNum : getPreReleaseNumber(sourceVersion);
     } else if (currentStatus === 'debug') {
       sourceVersion = this.findStatusSourceVersion(file, base);
       const sourceParsed = parseVersionForStatus(sourceVersion);
@@ -1005,16 +1077,27 @@ class Patcher {
       return { name: 'version-status', skipped: true, reason: 'already-status' };
     }
 
-    this.backupFile(file);
+    const backup = this.backupFile(file);
     data.version = targetVersion;
-    this.writeJson(file, data);
-    this.writeVersionMeta({
-      sourceVersion,
-      baseVersion: base,
-      preNum,
-      status: targetStatus,
-      currentVersion: targetVersion,
-    });
+    try {
+      this.writeJson(file, data);
+      this.writeVersionMeta({
+        sourceVersion,
+        baseVersion: base,
+        preNum,
+        status: targetStatus,
+        currentVersion: targetVersion,
+      });
+    } catch (err) {
+      // 版本号与状态记录必须作为一个整体成功；元数据写入失败时恢复原 interface.json。
+      try {
+        fs.copyFileSync(backup, file);
+      } catch (_) {
+        // 恢复失败时保留原始异常，由上层报告失败
+      }
+      this.log.error('切换版本状态失败，已尝试恢复原 interface.json:', err.message);
+      throw err;
+    }
     this.log.info(
       `版本状态已切换为「${versionStatusLabel(targetStatus)}」: ${currentVersion} -> ${targetVersion}`
     );
@@ -1063,6 +1146,16 @@ class Patcher {
       path.join(this.root, 'assets', 'resource_adb', 'pipeline', 'nodes.json'),
     ];
     return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  getZiplineFile() {
+    const base = this.getBaseDir();
+    const candidates = [
+      path.join(base, 'tasks', 'setting', 'Zipline.json'),
+      path.join(this.root, 'tasks', 'setting', 'Zipline.json'),
+      path.join(this.root, 'assets', 'tasks', 'setting', 'Zipline.json'),
+    ];
+    return [...new Set(candidates)].find((p) => fs.existsSync(p)) || null;
   }
 
   readJson(file) {
@@ -1129,8 +1222,8 @@ class Patcher {
       }
       return dest;
     } catch (err) {
-      this.log.warn('备份失败（继续）:', err.message);
-      return null;
+      this.log.error('备份失败，已中止本次修改:', err.message);
+      throw new Error(`备份 ${path.relative(this.root, file)} 失败，未修改该文件：${err.message}`);
     }
   }
 
@@ -1398,11 +1491,39 @@ class Patcher {
       return { name: 'interface', skipped: true, reason: 'bad-version' };
     }
 
-    this.backupFile(file);
     const oldVersion = data.version;
-    const preNum = getPreReleaseNumber(data.version);
-    data.version = `v${m[1]}-custom.${preNum}`;
-    this.writeJson(file, data);
+    const meta = this.readVersionMeta();
+    let sourceVersion = oldVersion;
+    let preNum = getPreReleaseNumber(oldVersion);
+    if (
+      meta &&
+      meta.sourceVersion &&
+      (meta.baseVersion === m[1] || (parseVersionForStatus(meta.sourceVersion) || {}).base === m[1])
+    ) {
+      sourceVersion = meta.sourceVersion;
+      preNum = Number.isInteger(meta.preNum) ? meta.preNum : getPreReleaseNumber(sourceVersion);
+    }
+    const targetVersion = `v${m[1]}-custom.${preNum}`;
+    const backup = this.backupFile(file);
+    data.version = targetVersion;
+    try {
+      this.writeJson(file, data);
+      this.writeVersionMeta({
+        sourceVersion,
+        baseVersion: m[1],
+        preNum,
+        status: 'debug',
+        currentVersion: targetVersion,
+      });
+    } catch (err) {
+      try {
+        fs.copyFileSync(backup, file);
+      } catch (_) {
+        // 恢复失败时保留原始异常
+      }
+      this.log.error('自动更新补丁写入失败，已尝试恢复原 interface.json:', err.message);
+      throw err;
+    }
     this.log.info(`自动更新已改为非强制: ${oldVersion} -> ${data.version}`);
     return { name: 'interface', patched: true, oldVersion, newVersion: data.version };
   }
@@ -1498,6 +1619,88 @@ class Patcher {
     return { name: 'nodes', patched: true };
   }
 
+  buildZiplineAlwaysCase() {
+    return {
+      name: 'Always',
+      label: '$option.ZiplineRouting.cases.Always.label',
+      pipeline_override: {
+        MapNavigatorZiplinePreference: {
+          attach: {
+            zipline: 'always',
+          },
+        },
+      },
+    };
+  }
+
+  patchZiplineAlways() {
+    const file = this.getZiplineFile();
+    if (!file) {
+      this.log.warn('未找到 tasks/setting/Zipline.json，跳过解锁滑索始终启用选项');
+      return { name: 'zipline-always', skipped: true, reason: 'missing' };
+    }
+    const data = this.readJson(file);
+    const routing = data && data.option && data.option.ZiplineRouting;
+    if (!routing || !Array.isArray(routing.cases)) {
+      this.log.warn('Zipline.json 中未找到可用的 ZiplineRouting.cases 结构，跳过');
+      return { name: 'zipline-always', skipped: true, reason: 'bad-structure' };
+    }
+    if (routing.cases.some((item) => item && item.name === 'Always')) {
+      this.log.info('ZiplineRouting 已包含 Always（始终启用）选项，跳过');
+      return { name: 'zipline-always', skipped: true, reason: 'already-patched' };
+    }
+    const alwaysCase = this.buildZiplineAlwaysCase();
+    // 官方隐藏选项位于 Auto 与 Never 之间；按这个顺序插入，保持界面选择顺序自然。
+    const autoIndex = routing.cases.findIndex((item) => item && item.name === 'Auto');
+    const neverIndex = routing.cases.findIndex((item) => item && item.name === 'Never');
+    const insertAt =
+      autoIndex >= 0
+        ? autoIndex + 1
+        : neverIndex >= 0
+          ? neverIndex
+          : routing.cases.length;
+    const backup = this.backupFile(file);
+    routing.cases.splice(insertAt, 0, alwaysCase);
+    try {
+      this.writeJson(file, data);
+    } catch (err) {
+      try {
+        fs.copyFileSync(backup, file);
+      } catch (_) {
+        // 恢复失败时保留原始异常
+      }
+      throw err;
+    }
+    this.log.info('已解锁隐藏的滑索寻路选项「始终启用」（Always）');
+    return { name: 'zipline-always', patched: true };
+  }
+
+  revertZiplineAlways() {
+    const file = this.getZiplineFile();
+    if (!file) {
+      this.log.warn('未找到 tasks/setting/Zipline.json，跳过撤销滑索始终启用选项');
+      return { name: 'zipline-always-revert', skipped: true, reason: 'missing' };
+    }
+    const data = this.readJson(file);
+    const routing = data && data.option && data.option.ZiplineRouting;
+    if (!routing || !Array.isArray(routing.cases)) {
+      return { name: 'zipline-always-revert', skipped: true, reason: 'bad-structure' };
+    }
+    const expected = this.buildZiplineAlwaysCase();
+    const index = routing.cases.findIndex(
+      (item) => item && item.name === 'Always' && deepEqualJson(item, expected)
+    );
+    if (index < 0) {
+      this.log.info('未找到由本工具解锁的 Always 选项，跳过撤销');
+      return { name: 'zipline-always-revert', skipped: true, reason: 'not-patched' };
+    }
+    this.backupFile(file);
+    routing.cases.splice(index, 1);
+    this.writeJson(file, data);
+    this.log.info('已重新隐藏滑索寻路选项「始终启用」（Always）');
+    return { name: 'zipline-always-revert', patched: true };
+  }
+
   revertInterface() {
     const file = this.resolveInterfaceFile();
     if (!file) {
@@ -1515,7 +1718,20 @@ class Patcher {
     const backups = this.listBackups(path.basename(file)).slice().reverse();
     let originalVersion = null;
     const versionMeta = this.readVersionMeta();
-    if (versionMeta && versionMeta.currentVersion === current.version && versionMeta.sourceVersion) {
+    const currentStatus = getVersionStatus(current.version);
+    const sameBaseMeta =
+      versionMeta &&
+      versionMeta.sourceVersion &&
+      currentStatus === 'debug' &&
+      (versionMeta.baseVersion === (parseVersionForStatus(current.version) || {}).base ||
+        versionMeta.sourceVersion === current.version);
+    if (
+      versionMeta &&
+      versionMeta.sourceVersion &&
+      (versionMeta.currentVersion === current.version ||
+        versionMeta.sourceVersion === current.version ||
+        sameBaseMeta)
+    ) {
       originalVersion = versionMeta.sourceVersion;
     } else {
       for (const backup of backups) {
@@ -1545,11 +1761,33 @@ class Patcher {
     const results = [];
 
     const itemFile = path.join(this.getTasksDir(), 'ItemTransfer.json');
-    const itemBackup = this.findBackup('ItemTransfer.json');
-    if (itemBackup && fs.existsSync(itemFile)) {
-      fs.copyFileSync(itemBackup, itemFile);
-      this.log.info('已撤销库存转移 AutoTeleport 补丁（还原 tasks/ItemTransfer.json）');
-      results.push({ name: 'itemtransfer-revert', patched: true });
+    if (fs.existsSync(itemFile)) {
+      const currentItem = this.readJson(itemFile);
+      let matchingBackup = null;
+      for (const backup of this.listBackups('ItemTransfer.json').slice().reverse()) {
+        try {
+          const backupData = this.readJson(backup.file);
+          const expected = simulateTeleportItemPatch(backupData);
+          if (expected && deepEqualJson(expected, currentItem)) {
+            matchingBackup = backup;
+            break;
+          }
+        } catch (_) {
+          // 跳过损坏或结构不匹配的旧备份
+        }
+      }
+      if (matchingBackup) {
+        // 当前文件仍与本工具补丁后的结构一致，才是安全还原；若 MaaEnd 已更新文件结构则不动它。
+        this.backupFile(itemFile);
+        fs.copyFileSync(matchingBackup.file, itemFile);
+        this.log.info('已撤销库存转移 AutoTeleport 补丁（还原 tasks/ItemTransfer.json）');
+        results.push({ name: 'itemtransfer-revert', patched: true });
+      } else {
+        this.log.warn(
+          'tasks/ItemTransfer.json 已不是本工具补丁后的状态（可能已被 MaaEnd 更新），为避免覆盖新版内容跳过还原'
+        );
+        results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'not-patched-or-updated' });
+      }
     } else {
       results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'no-backup-or-missing' });
     }
@@ -1562,27 +1800,22 @@ class Patcher {
     try {
       const data = this.readJson(nodeFile);
       const next = data.ItemTransfer && data.ItemTransfer.next;
-      // 只有当初由本工具插入过分枝时才移除。若 MaaEnd 原版 ItemTransfer.next 本来就包含
-      // ItemTransferInBackpack，之前的 patchNodes 会跳过，此时撤销也必须保持原样。
-      const hadOriginalNextWithoutBranch = this.listBackups(path.basename(nodeFile))
-        .slice()
-        .reverse()
-        .some((backup) => {
-          try {
-            const backupNext = this.readJson(backup.file).ItemTransfer?.next;
-            const hasStart = Array.isArray(backupNext)
-              ? backupNext.includes('ItemTransferStart')
-              : backupNext === 'ItemTransferStart';
-            const hasBranch = Array.isArray(backupNext)
-              ? backupNext.includes('ItemTransferInBackpack')
-              : typeof backupNext === 'string' && backupNext.includes('ItemTransferInBackpack');
-            return hasStart && !hasBranch;
-          } catch (_) {
-            return false;
+      // 只有当前节点文件仍与本工具某次补丁后的结构一致时才移除分支；
+      // 若 MaaEnd 已更新 pipeline（含原生分支或其它新字段），不动当前文件。
+      let isStillOurPatch = false;
+      for (const backup of this.listBackups(path.basename(nodeFile)).slice().reverse()) {
+        try {
+          const expected = simulateTeleportNodesPatch(this.readJson(backup.file));
+          if (expected && deepEqualJson(expected, data)) {
+            isStillOurPatch = true;
+            break;
           }
-        });
+        } catch (_) {
+          // 跳过损坏备份
+        }
+      }
       let changed = false;
-      if (hadOriginalNextWithoutBranch && Array.isArray(next)) {
+      if (isStillOurPatch && Array.isArray(next)) {
         const startIdx = next.indexOf('ItemTransferStart');
         if (startIdx >= 0 && next[startIdx + 1] === 'ItemTransferInBackpack') {
           next.splice(startIdx + 1, 1);
@@ -1950,9 +2183,9 @@ function printUsage(logger = log) {
   logger.info(
     [
       '用法: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
-      '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --unblock-files  --all',
+      '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --zipline-always  --unblock-files  --all',
       '版本状态: --version-status <stable|beta|debug>（正式版/公测版/调试版），不能与 --auto-update 同用',
-      '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting',
+      '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting  --revert-zipline-always',
       '不带功能参数时默认应用 auto-update、teleport、launch-order、legacy-crafting，并清除 Windows 下载来源阻止标记（local-hotkey 需显式指定）。',
       '仅解除 Windows 文件阻止标记可单独运行: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] --unblock-files',
     ].join('\n')
@@ -1994,6 +2227,7 @@ function runCli(argv, options = {}) {
     'local-hotkey': wantAll || flags.has('local-hotkey'),
     'launch-order': wantAll || flags.has('launch-order'),
     'legacy-crafting': wantAll || flags.has('legacy-crafting'),
+    'zipline-always': wantAll || flags.has('zipline-always'),
     'unblock-files': wantAll || flags.has('unblock-files'),
   };
   if (!applyRequested && !revertRequested) {
@@ -2011,6 +2245,7 @@ function runCli(argv, options = {}) {
     'revert-local-hotkey': 'local-hotkey',
     'revert-launch-order': 'launch-order',
     'revert-legacy-crafting': 'legacy-crafting',
+    'revert-zipline-always': 'zipline-always',
   };
   const revertedFeatures = new Set();
   for (const [flag, feature] of Object.entries(revertByFlag)) {
@@ -2046,6 +2281,7 @@ function runCli(argv, options = {}) {
       ['revert-local-hotkey', 'local-hotkey-revert', () => patcher.revertLocalHotkey()],
       ['revert-launch-order', 'launch-order-revert', () => patcher.revertLaunchOrder()],
       ['revert-legacy-crafting', 'legacy-crafting-revert', () => patcher.revertLegacyCrafting()],
+      ['revert-zipline-always', 'zipline-always-revert', () => patcher.revertZiplineAlways()],
     ];
     for (const [flag, fallback, fn] of tasks) {
       if (!flags.has(flag)) continue;
@@ -2115,6 +2351,7 @@ function runCli(argv, options = {}) {
   }
   if (applyByFlag['launch-order']) apply('launch-order', () => patcher.patchLaunchOrder());
   if (applyByFlag['legacy-crafting']) apply('legacy-crafting', () => patcher.patchLegacyCrafting());
+  if (applyByFlag['zipline-always']) apply('zipline-always', () => patcher.patchZiplineAlways());
   if (applyByFlag['local-hotkey']) apply('local-hotkey', () => patcher.patchLocalHotkey());
 
   if (applyResults.length > 0) {

@@ -4,12 +4,14 @@
  *
  * 用途：
  *   当 interface.json 被补丁成调试版本（-custom）后，MXU 会隐藏内置的“检查更新”区域。
- *   本工具优先使用 GitHub Releases API（免费）检查 MaaEnd 是否有新版本，
- *   从而在保持自动更新被禁用的同时，仍然可以手动检测更新。
+ *   本工具提供独立的手动更新检查：自动（GitHub → MaaEnd 官网 → MirrorChyan）、
+ *   GitHub、MaaEnd 官网、MirrorChyan（CDK）四种方式。
  *
  * 说明：
  *   - GitHub Releases API 无需付费/CDK；
- *   - 如果 GitHub 不可用，会回退到 MirrorChyan API（该 API 需要 CDK 才能拿到下载链接）。
+ *   - 官网页面只提供版本号，不区分 stable/beta 频道；
+ *   - 回退到 MirrorChyan 时必填 CDK 仅对显式 mirror 方式生效，自动方式未填 CDK 仍可查询版本；
+ *   - CDK 只在内存与本次请求中使用，不在输出或日志中泄露。
  *
  * 用法：
  *   runtime\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta]
@@ -19,10 +21,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { parseJsonc } = require('./maaend-patcher.js');
 
 const ROOT = __dirname;
 
-const GITHUB_API = 'https://api.github.com/repos/MaaEnd/MaaEnd/releases?per_page=30';
+const GITHUB_API = 'https://api.github.com/repos/MaaEnd/MaaEnd/releases?per_page=100';
 const MIRRORCHYAN_API_BASES = [
   'https://mirrorchyan.com/api/resources',
   'https://mirrorchyan.net/api/resources',
@@ -41,9 +44,9 @@ function formatError(err) {
 
 function readJson(file) {
   try {
-    // 部分编辑器会在 UTF-8 文件开头写入 BOM，JSON.parse 不接受它。
+    // 与补丁核心一致，兼容 BOM、JSONC 注释和尾随逗号。
     const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-    return JSON.parse(text);
+    return parseJsonc(text);
   } catch (err) {
     throw new Error(`无法读取或解析 ${file}: ${err.message}`);
   }
@@ -86,7 +89,18 @@ function redactSecret(text, secret) {
   const message = String(text === undefined || text === null ? '' : text);
   const value = String(secret || '');
   if (!value) return message;
-  return message.split(value).join('***');
+  const variants = new Set([value]);
+  try {
+    variants.add(encodeURIComponent(value));
+    variants.add(encodeURIComponent(value).replace(/%20/g, '+'));
+  } catch (_) {
+    // 无法编码时只替换原文
+  }
+  let result = message;
+  for (const variant of variants) {
+    if (variant) result = result.split(variant).join('***');
+  }
+  return result;
 }
 
 function describeMirrorChyanError(code, msg, cdk) {
@@ -128,12 +142,36 @@ function compareNumericStrings(a, b) {
   return na < nb ? -1 : 1;
 }
 
+const CUSTOM_SUFFIX_RE = /-custom\.\d+$/i;
+
+function parseVersionCore(value) {
+  const text = String(value || '').trim();
+  const match = SEMVER_RE.exec(text);
+  if (!match || match[0].length !== text.length) return null;
+  return {
+    base: `${match[1]}.${match[2]}.${match[3]}`,
+    prerelease: match[4] || '',
+  };
+}
+
+// 与 MXU / 补丁核心一致：只有正式版以及 beta/rc 官方预发布版属于可自动更新的版本。
+function isUpdateableVersion(value) {
+  const text = String(value || '').trim();
+  if (text === 'DEBUG_VERSION') return false;
+  const parsed = parseVersionCore(text);
+  if (!parsed) return false;
+  if (!parsed.prerelease) return true;
+  return parsed.prerelease
+    .split('.')
+    .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc');
+}
+
 function getOriginalVersion(root = ROOT) {
   const baseDir = path.resolve(root);
   const backupDir = path.join(baseDir, 'cache', 'maaend-patcher-backup');
   const versionMetaFile = path.join(baseDir, 'cache', 'maaend-patcher-version.json');
 
-  // 读取当前 interface.json 版本，供版本状态切换记录校验使用。
+  // 读取当前 interface.json 版本。
   let currentInterfaceVersion = '';
   for (const intfFile of [
     path.join(baseDir, 'interface.json'),
@@ -150,26 +188,37 @@ function getOriginalVersion(root = ROOT) {
     }
   }
 
-  // 版本状态切换（正式版/公测版/调试版）会记录来源版本；
-  // 调试版（-custom）下用它还原原始版本，其它状态直接以当前版本为准。
+  const currentParsed = parseVersionCore(currentInterfaceVersion);
+  const currentHasCustomSuffix = CUSTOM_SUFFIX_RE.test(currentInterfaceVersion);
+  const currentIsDebug =
+    currentInterfaceVersion === 'DEBUG_VERSION' ||
+    currentHasCustomSuffix ||
+    (currentParsed ? !isUpdateableVersion(currentInterfaceVersion) : false);
+
+  // 当前已是正式版或公测版/rc 时，interface.json 就是可靠来源。
+  // 旧备份只在当前版本被改成调试后缀（或当前版本不可用）时才用于还原。
+  if (currentInterfaceVersion && currentParsed && !currentIsDebug) {
+    return currentInterfaceVersion;
+  }
+
+  // 版本状态切换记录优先：既支持当前=-custom.N 的记录命中，也支持
+  // 旧版 --auto-update 未同步更新 currentVersion 时按同 base 的 sourceVersion 还原。
   try {
     const meta = readJson(versionMetaFile);
-    if (
-      meta &&
-      (meta.currentVersion === currentInterfaceVersion ||
-        meta.sourceVersion === currentInterfaceVersion)
-    ) {
-      const normalized = currentInterfaceVersion.replace(/^v/i, '');
-      const match = /^\d+\.\d+\.\d+-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)$/.exec(normalized);
-      const isPreview =
-        normalized === 'DEBUG_VERSION' ||
-        (match &&
-          !match[1]
-            .split('.')
-            .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc'));
-      if (!isPreview) return currentInterfaceVersion;
-      if (typeof meta.sourceVersion === 'string' && meta.sourceVersion.trim()) {
-        return meta.sourceVersion.trim();
+    if (meta && typeof meta.sourceVersion === 'string' && meta.sourceVersion.trim()) {
+      const source = meta.sourceVersion.trim();
+      const parsedSource = parseVersionCore(source);
+      const sameBase =
+        !currentParsed ||
+        !parsedSource ||
+        currentParsed.base === parsedSource.base ||
+        meta.baseVersion === currentParsed.base;
+      const matched =
+        meta.currentVersion === currentInterfaceVersion ||
+        meta.sourceVersion === currentInterfaceVersion ||
+        (currentIsDebug && sameBase);
+      if (matched && parsedSource && isUpdateableVersion(source)) {
+        return source;
       }
     }
   } catch (_) {
@@ -196,42 +245,53 @@ function getOriginalVersion(root = ROOT) {
       return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
     });
 
+  const candidates = [];
   let patchedBackupFallback = null;
   for (const backup of backups) {
     try {
       const version = getVersionFromData(readJson(path.join(backupDir, backup.name)));
       if (!version) continue;
-      // 旧版/异常情况下可能产生“已改成 -custom 之后”的 interface 备份；
-      // 它们不是原始版本，继续向前找，只有实在没有时才退回去掉后缀的版本。
-      const isPatchedVersion = /-custom\.\d+$/i.test(version) || version === 'DEBUG_VERSION';
-      if (isPatchedVersion) {
-        if (!patchedBackupFallback && /-custom\.\d+$/i.test(version)) {
-          patchedBackupFallback = version.replace(/-custom\.\d+$/i, '');
+      if (CUSTOM_SUFFIX_RE.test(version) || version === 'DEBUG_VERSION') {
+        // 旧版/异常情况下可能产生“已改成 -custom 之后”的 interface 备份；
+        // 它们不是原始版本，只有实在没有其它来源时才退回去掉后缀的版本。
+        if (!patchedBackupFallback && CUSTOM_SUFFIX_RE.test(version)) {
+          const stripped = version.replace(CUSTOM_SUFFIX_RE, '');
+          if (parseVersionCore(stripped)) patchedBackupFallback = stripped;
         }
         continue;
       }
-      return version;
+      const parsed = parseVersionCore(version);
+      if (parsed && isUpdateableVersion(version)) {
+        candidates.push({ version, parsed });
+      }
     } catch (_) {
       // 损坏的备份不会阻断继续查找更早的有效备份。
     }
   }
 
-  // 发布布局在根目录；源码/部分整合包在 assets/interface.json，两者都尝试。
-  const intfCandidates = [
-    path.join(baseDir, 'interface.json'),
-    path.join(baseDir, 'assets', 'interface.json'),
-  ];
-  for (const intfFile of intfCandidates) {
-    try {
-      const version = getVersionFromData(readJson(intfFile));
-      if (!version) continue;
-      const cleaned = version.replace(/-custom\.\d+$/, '');
-      if (cleaned) return cleaned;
-    } catch (_) {
-      // 尝试下一个候选路径
+  if (currentIsDebug) {
+    if (currentParsed) {
+      const sameBase = candidates.filter((c) => c.parsed.base === currentParsed.base);
+      // 优先原始 beta/rc；中间状态切换可能留下更新的正式版备份，不能让它覆盖来源序号。
+      const prerelease = sameBase.find((c) => isUpdateableVersion(c.version) && c.parsed.prerelease);
+      if (prerelease) return prerelease.version;
+      if (sameBase.length) return sameBase[0].version;
+      if (currentHasCustomSuffix) {
+        const stripped = currentInterfaceVersion.replace(CUSTOM_SUFFIX_RE, '');
+        if (parseVersionCore(stripped)) return stripped;
+      }
+      return `v${currentParsed.base}`;
     }
+    if (candidates.length) return candidates[0].version;
+    if (patchedBackupFallback) return patchedBackupFallback;
+    return currentInterfaceVersion || null;
   }
-  return patchedBackupFallback || null;
+
+  // 当前 interface 不可解析或缺失：回退最新的官方版本备份。
+  if (candidates.length) return candidates[0].version;
+  if (patchedBackupFallback) return patchedBackupFallback;
+  if (currentInterfaceVersion) return currentInterfaceVersion.replace(CUSTOM_SUFFIX_RE, '');
+  return null;
 }
 
 const SEMVER_RE =
@@ -306,54 +366,71 @@ function findWindowsAsset(assets) {
 }
 
 async function checkWithGitHub(current, channel) {
-  let resp;
-  try {
-    resp = await fetch(GITHUB_API, {
-      headers: {
-        'User-Agent': 'MaaEnd-Patcher',
-        Accept: 'application/vnd.github+json',
-      },
-      signal: AbortSignal.timeout(20000),
-    });
-  } catch (err) {
-    throw new Error(`GitHub API 请求失败：${formatError(err)}`);
-  }
-  if (!resp.ok) {
-    if (resp.status === 403) {
-      throw new Error('GitHub API 调用频率超限（403），请稍后再试');
-    }
-    throw new Error(`GitHub API HTTP ${resp.status}`);
-  }
-  let releases;
-  try {
-    releases = await resp.json();
-  } catch (err) {
-    throw new Error(`GitHub API 返回的 JSON 无效：${formatError(err)}`);
-  }
-  if (!Array.isArray(releases) || releases.length === 0) {
-    throw new Error('GitHub 上没有可用 release');
-  }
-
+  const MAX_PAGES = 5;
   const pickNewest = (list) =>
     list.reduce((best, item) => {
       if (!best) return item;
       return compareVersions(item.tag_name, best.tag_name) > 0 ? item : best;
     }, null);
-  const validReleases = releases.filter(
-    (r) => r && !r.draft && typeof r.tag_name === 'string' && SEMVER_RE.test(r.tag_name)
-  );
-  let release = null;
-  if (channel === 'beta') {
-    // 公测频道取“最新发布”，包括正式版（与 MirrorChyan 的 beta 频道一致）：
-    // 正式版发布后，不应继续把更旧的 beta 当成最新版。
-    release = pickNewest(validReleases) || releases.find((r) => r.prerelease === true) || releases[0];
-  } else {
-    release =
-      pickNewest(validReleases.filter((r) => r.prerelease !== true)) ||
-      releases.find((r) => r.prerelease === false) ||
-      releases[0];
+
+  const releases = [];
+  let eligible = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const url = page === 1 ? GITHUB_API : `${GITHUB_API}&page=${page}`;
+    let resp;
+    try {
+      resp = await fetch(url, {
+        headers: {
+          'User-Agent': 'MaaEnd-Patcher',
+          Accept: 'application/vnd.github+json',
+        },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (err) {
+      throw new Error(`GitHub API 请求失败：${formatError(err)}`);
+    }
+    if (!resp.ok) {
+      if (resp.status === 403) {
+        throw new Error('GitHub API 调用频率超限（403），请稍后再试');
+      }
+      throw new Error(`GitHub API HTTP ${resp.status}`);
+    }
+    let pageReleases;
+    try {
+      pageReleases = await resp.json();
+    } catch (err) {
+      throw new Error(`GitHub API 返回的 JSON 无效：${formatError(err)}`);
+    }
+    if (!Array.isArray(pageReleases)) {
+      throw new Error('GitHub API 返回的 release 列表格式无效');
+    }
+    if (pageReleases.length === 0) break;
+    releases.push(...pageReleases);
+
+    // 以 tag 本身的 SemVer 结构为准，而不是只信 GitHub 的 prerelease 标志：
+    // 正式频道绝不接受带预发布后缀的版本；公测频道仅接受正式版、beta 与 rc，
+    // 不把 nightly/alpha/custom 等调试预发布误当成公测版。
+    eligible = releases.filter((release) => {
+      if (!release || release.draft || typeof release.tag_name !== 'string') return false;
+      const parsed = parseVersionCore(release.tag_name);
+      if (!parsed) return false;
+      if (!parsed.prerelease) return true;
+      if (channel !== 'beta') return false;
+      return parsed.prerelease
+        .split('.')
+        .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc');
+    });
+    if (eligible.length > 0 || pageReleases.length < 100) break;
   }
 
+  if (eligible.length === 0) {
+    throw new Error(
+      channel === 'beta'
+        ? 'GitHub 上没有可用的正式版、beta 或 rc 发布'
+        : 'GitHub 上没有可用的正式版发布'
+    );
+  }
+  const release = pickNewest(eligible);
   const latest = String(release.tag_name || '');
   const asset = findWindowsAsset(release.assets);
   return {
@@ -434,15 +511,18 @@ async function checkWithMirrorChyan(current, channel, cdk = '', rid = 'MaaEnd') 
         signal: AbortSignal.timeout(15000),
       });
     } catch (err) {
-      lastError = new Error(`MirrorChyan 请求失败（${base}）：${formatError(err)}`);
+      lastError = new Error(
+        redactSecret(`MirrorChyan 请求失败（${base}）：${formatError(err)}`, cdk)
+      );
       continue;
     }
     let json = null;
     let jsonError = null;
     try {
       json = await resp.json();
-    } catch (err) {
-      jsonError = err;
+    } catch (_) {
+      // 不保留底层 JSON.parse 错误：Node 的错误文本可能内嵌响应正文，从而把回显的 CDK 带入日志。
+      jsonError = new Error('响应正文不是有效 JSON');
     }
     // 官方文档要求 HTTP 非 2xx 时也尝试解析 JSON 业务错误码；只有 2xx 且 code=0 才接受。
     if (resp.ok && json && json.code === 0) {
@@ -464,7 +544,7 @@ async function checkWithMirrorChyan(current, channel, cdk = '', rid = 'MaaEnd') 
       continue;
     }
     if (jsonError) {
-      lastError = new Error(`MirrorChyan 返回的 JSON 无效（${base}）：${formatError(jsonError)}`);
+      lastError = new Error(`MirrorChyan 返回的 JSON 无效（${base}）`);
       continue;
     }
     lastError = new Error(
@@ -480,9 +560,9 @@ async function checkWithMirrorChyan(current, channel, cdk = '', rid = 'MaaEnd') 
   }
 
   return {
-    latest: (data.data && data.data.version_name) || '',
-    releaseNote: (data.data && data.data.release_note) || '',
-    downloadUrl: (data.data && data.data.url) || '',
+    latest: redactSecret((data.data && data.data.version_name) || '', cdk),
+    releaseNote: redactSecret((data.data && data.data.release_note) || '', cdk),
+    downloadUrl: redactSecret((data.data && data.data.url) || '', cdk),
     fileSize: (data.data && data.data.filesize) || 0,
     updateType: (data.data && data.data.update_type) || 'full',
     downloadSource: 'mirrorchyan',
@@ -581,6 +661,11 @@ async function checkUpdate(root, channelArg, options = {}) {
       `无法确定 MaaEnd 原始版本号：${root} 下缺少有效的 interface.json，且 cache/maaend-patcher-backup 中没有包含 version 的有效备份`
     );
   }
+  if (!parseVersionCore(current)) {
+    throw new Error(
+      `当前版本号「${current}」不是可比较的 SemVer 版本，无法判断是否有更新；请检查 interface.json 的 version 字段或版本状态记录。`
+    );
+  }
 
   const channel = channelArg || (/beta|rc/i.test(current) ? 'beta' : 'stable');
   const source = validateSource(options.source);
@@ -646,7 +731,7 @@ async function checkUpdate(root, channelArg, options = {}) {
           : 'GitHub 与官网均不可用，已回退到 MirrorChyan API（下载链接可能需要 CDK）',
   };
 
-  return {
+  const result = {
     current,
     latest: info.latest,
     hasUpdate,
@@ -660,13 +745,22 @@ async function checkUpdate(root, channelArg, options = {}) {
     errorMessage: info.errorMessage || '',
     note: notes[usedFallback] || '',
   };
+  // 统一在输出边界脱敏：第三方响应、错误正文或异常文本即使回显 CDK，也不会进入 GUI 日志/标准输出。
+  for (const key of Object.keys(result)) {
+    if (typeof result[key] === 'string') result[key] = redactSecret(result[key], cdk);
+  }
+  return result;
 }
 
 async function main(argv = process.argv.slice(2)) {
   const { root, channel, source = 'auto', cdk = '' } = parseArgs(argv);
-  const result = await checkUpdate(root, channel, { source, cdk });
-  // 成功时 stdout 只能出现这一份 JSON，GUI 会直接 ConvertFrom-Json。
-  console.log(JSON.stringify(result, null, 2));
+  try {
+    const result = await checkUpdate(root, channel, { source, cdk });
+    // 成功时 stdout 只能出现这一份 JSON，GUI 会直接 ConvertFrom-Json。
+    console.log(JSON.stringify(result, null, 2));
+  } catch (err) {
+    throw new Error(redactSecret(formatError(err), cdk));
+  }
 }
 
 if (require.main === module) {

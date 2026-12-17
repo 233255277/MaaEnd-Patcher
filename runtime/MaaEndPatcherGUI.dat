@@ -15,6 +15,20 @@ if (-not [string]::IsNullOrWhiteSpace($env:MAAEND_PATCHER_HOME) -and (Test-Path 
     }
 }
 $script:PatcherName = 'maaend-patcher.js'
+$script:PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (-not (Test-Path -LiteralPath $script:PowerShellExe)) { $script:PowerShellExe = 'powershell.exe' }
+
+function Normalize-RootPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $value = $Path.Trim()
+    if ($value.Length -gt 1) {
+        $without = $value.TrimEnd('\', '/')
+        if ($without -match '^[A-Za-z]:$') { return "$without\" }
+        if ($without.Length -gt 0) { return $without }
+    }
+    return $value
+}
 
 # 备份文件 -> 目标相对路径（用于还原）
 $script:BackupTargetMap = @{
@@ -183,6 +197,7 @@ function Get-PatchStatus {
         LocalHotkey    = '未知'
         LaunchTasks    = '未启用'
         LegacyCrafting = '未启用'
+        ZiplineAlways  = '未检测到'
         Patched        = $false
     }
     if (-not $status.Exists) { return $status }
@@ -288,6 +303,24 @@ function Get-PatchStatus {
         }
     }
 
+    $ziplineFile = $null
+    foreach ($ziplineCandidate in @(
+        (Join-Path $assetRoot 'tasks/setting/Zipline.json'),
+        (Join-Path $Root 'tasks/setting/Zipline.json'),
+        (Join-Path $Root 'assets/tasks/setting/Zipline.json')
+    )) {
+        if (Test-FilePath $ziplineCandidate) { $ziplineFile = $ziplineCandidate; break }
+    }
+    if ($ziplineFile) {
+        $status.ZiplineAlways = '未解锁'
+        $zipline = Get-JsonFile $ziplineFile
+        if ($zipline -and $zipline.option -and $zipline.option.ZiplineRouting -and $zipline.option.ZiplineRouting.cases) {
+            if (@($zipline.option.ZiplineRouting.cases | Where-Object { $_.name -eq 'Always' }).Count -gt 0) {
+                $status.ZiplineAlways = '已解锁'
+            }
+        }
+    }
+
     # 版本状态现在可自由选择正式版/公测版/调试版，不再要求必须禁用自动更新；
     # 只要版本可识别且传送补丁与节点已就绪，即视为核心补丁已应用。
     $status.Patched = ($status.AutoUpdate -ne '未知') -and ($status.AutoTeleport -like '已恢复*') -and ($status.NodesReady -eq '已就绪')
@@ -295,7 +328,10 @@ function Get-PatchStatus {
 }
 
 function Update-StatusDisplay {
+    param([switch]$PreserveSelections)
     $root = $txtRoot.Text.Trim()
+    $normalizedRoot = Normalize-RootPath $root
+    $sameRoot = $script:LastStatusRoot -and ($script:LastStatusRoot -ieq $normalizedRoot)
     $isAdmin = Test-IsAdministrator
     $adminText = if ($isAdmin) { '管理员' } else { '普通' }
 
@@ -307,6 +343,7 @@ function Update-StatusDisplay {
         $lblHotkey.Text = '快捷键：-'
         $lblLaunch.Text = '启动游戏任务：-'
         $lblLegacy.Text = '旧版制作兼容：-'
+        $lblZipline.Text = '滑索隐藏选项：-'
         $lblSummary.Text = '补丁状态：目录无效'
         $lblAdmin.Text = "权限：$adminText"
         $lblAdmin.ForeColor = if ($isAdmin) { [System.Drawing.Color]::ForestGreen } else { [System.Drawing.Color]::Firebrick }
@@ -322,6 +359,7 @@ function Update-StatusDisplay {
     $lblHotkey.Text = "快捷键：$($s.LocalHotkey)"
     $lblLaunch.Text = "启动游戏任务：$($s.LaunchTasks)"
     $lblLegacy.Text = "旧版制作兼容：$($s.LegacyCrafting)"
+    $lblZipline.Text = "滑索隐藏选项：$($s.ZiplineAlways)"
     $lblAdmin.Text = "权限：$adminText"
     $lblAdmin.ForeColor = if ($isAdmin) { [System.Drawing.Color]::ForestGreen } else { [System.Drawing.Color]::Firebrick }
     if ($s.Patched) {
@@ -331,11 +369,15 @@ function Update-StatusDisplay {
         $lblSummary.Text = '补丁状态：尚未应用'
         $lblSummary.ForeColor = [System.Drawing.Color]::Firebrick
     }
-    $cmbVersionStatus.SelectedItem = Get-VersionStatusLabel -Version $s.Version
-    $chkTeleport.Checked = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
-    $chkLocalHotkey.Checked = ($s.LocalHotkey -eq '仅前台（已应用）')
-    $chkLaunchOrder.Checked = ($s.LaunchTasks -eq '已启用')
-    $chkLegacyCrafting.Checked = ($s.LegacyCrafting -eq '已启用')
+    if (-not $PreserveSelections -or -not $sameRoot) {
+        $cmbVersionStatus.SelectedItem = Get-VersionStatusLabel -Version $s.Version
+        $chkTeleport.Checked = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
+        $chkLocalHotkey.Checked = ($s.LocalHotkey -eq '仅前台（已应用）')
+        $chkLaunchOrder.Checked = ($s.LaunchTasks -eq '已启用')
+        $chkLegacyCrafting.Checked = ($s.LegacyCrafting -eq '已启用')
+        $chkZiplineAlways.Checked = ($s.ZiplineAlways -eq '已解锁')
+    }
+    $script:LastStatusRoot = $normalizedRoot
 
     $net = Get-NetworkMeteredStatus
     $lblNetwork.Text = "按流量计费的连接：$($net.Detail)"
@@ -353,16 +395,31 @@ function Write-Log {
     $txtLog.AppendText("[$(Get-Date -Format 'HH:mm:ss')] $Message`r`n")
 }
 
+function Set-BusyState {
+    param([bool]$Busy)
+    try {
+        $form.UseWaitCursor = $Busy
+        foreach ($control in @($script:BusyControls)) {
+            if ($control -and ($control -is [System.Windows.Forms.Control])) { $control.Enabled = -not $Busy }
+        }
+        if ($form.Visible) { $form.Refresh() }
+    } catch {
+        # 界面忙碌态只是提示，失败不影响实际功能
+    }
+}
+
 function Invoke-CacheBlockScript {
     param(
         [string]$ScriptPath,
         [string]$Action,
         [string]$Root
     )
+    Set-BusyState $true
     try {
         # 合并 stderr 时不应因调用方的 ErrorActionPreference=Stop 提前抛出，必须读取真实退出码。
         $ErrorActionPreference = 'Continue'
-        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath -Action $Action -MaaEndDir $Root 2>&1 | Out-String
+        $Root = Normalize-RootPath $Root
+        $output = & $script:PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath -Action $Action -MaaEndDir $Root 2>&1 | Out-String
         $exitCode = $LASTEXITCODE
         return [PSCustomObject]@{
             ExitCode = $exitCode
@@ -373,6 +430,8 @@ function Invoke-CacheBlockScript {
             ExitCode = -1
             Output   = $_.Exception.Message
         }
+    } finally {
+        Set-BusyState $false
     }
 }
 
@@ -381,6 +440,7 @@ function Invoke-Patcher {
         [string]$Root,
         [string[]]$Actions
     )
+    $Root = Normalize-RootPath $Root
     if (-not (Find-InterfacePath -Root $Root)) {
         Write-Log "错误：$Root 不是有效的 MaaEnd 目录（未找到 interface.json）"
         return $false
@@ -415,6 +475,7 @@ function Invoke-Patcher {
     $argList = @($patcher, $Root) + $Actions
     Write-Log "正在执行补丁动作：$($Actions -join ', ')"
     $prevEncoding = [Console]::OutputEncoding
+    Set-BusyState $true
     try {
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         # 把 stderr 的 NativeCommandError 转回纯文本，避免结果框显示 PowerShell 调用栈。
@@ -423,6 +484,7 @@ function Invoke-Patcher {
         } | Out-String
     } finally {
         [Console]::OutputEncoding = $prevEncoding
+        Set-BusyState $false
     }
     Write-Log $output.Trim()
     return $LASTEXITCODE -eq 0
@@ -449,7 +511,8 @@ function Sync-PatchState {
     $actions += "--version-status=$statusArg"
 
     $teleportEnabled = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
-    if ($chkTeleport.Checked -and -not $teleportEnabled) {
+    # 勾选状态一律幂等重放，即使状态文本漏检了 pipeline 节点也能自动修复；取消勾选时才撤销。
+    if ($chkTeleport.Checked) {
         $actions += '--teleport'
     } elseif (-not $chkTeleport.Checked -and $teleportEnabled) {
         $actions += '--revert-teleport'
@@ -468,7 +531,7 @@ function Sync-PatchState {
     }
 
     $launchEnabled = ($s.LaunchTasks -eq '已启用')
-    if ($chkLaunchOrder.Checked -and -not $launchEnabled) {
+    if ($chkLaunchOrder.Checked) {
         $actions += '--launch-order'
     } elseif (-not $chkLaunchOrder.Checked -and $launchEnabled) {
         $actions += '--revert-launch-order'
@@ -479,10 +542,17 @@ function Sync-PatchState {
         if ($chkLegacyCrafting.Checked) {
             Write-Log '当前 MaaEnd 已原生支持旧版简易制作/批量制作，无需应用兼容补丁。'
         }
-    } elseif ($chkLegacyCrafting.Checked -and $s.LegacyCrafting -ne '已启用') {
+    } elseif ($chkLegacyCrafting.Checked) {
         $actions += '--legacy-crafting'
     } elseif (-not $chkLegacyCrafting.Checked -and $s.LegacyCrafting -eq '已启用') {
         $actions += '--revert-legacy-crafting'
+    }
+
+    $ziplineUnlocked = ($s.ZiplineAlways -eq '已解锁')
+    if ($chkZiplineAlways.Checked) {
+        $actions += '--zipline-always'
+    } elseif (-not $chkZiplineAlways.Checked -and $ziplineUnlocked) {
+        $actions += '--revert-zipline-always'
     }
 
     $needsPatch = $actions.Count -gt 0
@@ -502,6 +572,7 @@ function Invoke-CheckUpdate {
         [string]$Source,
         [string]$Cdk
     )
+    $Root = Normalize-RootPath $Root
     if (-not (Find-InterfacePath -Root $Root)) {
         Write-Log "错误：$Root 不是有效的 MaaEnd 目录（未找到 interface.json）"
         return
@@ -584,6 +655,7 @@ function Invoke-CheckUpdate {
     $prevEncoding = [Console]::OutputEncoding
     $prevCdkEnv = [Environment]::GetEnvironmentVariable('MIRRORCHYAN_CDK', 'Process')
     $checkExitCode = 0
+    Set-BusyState $true
     try {
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         # CDK 只通过子进程环境变量传递，不出现在命令行参数和日志中。
@@ -596,6 +668,7 @@ function Invoke-CheckUpdate {
     } finally {
         [Environment]::SetEnvironmentVariable('MIRRORCHYAN_CDK', $prevCdkEnv, 'Process')
         [Console]::OutputEncoding = $prevEncoding
+        Set-BusyState $false
     }
 
     # 直接用整个输出解析 JSON
@@ -787,6 +860,7 @@ function Invoke-AutoBlockCheck {
 
 function Start-MaaEndApp {
     param([string]$Root)
+    $Root = Normalize-RootPath $Root
     if (-not (Test-DirectoryPath $Root)) {
         Write-Log "错误：MaaEnd 目录为空或不存在：$Root"
         [System.Windows.Forms.MessageBox]::Show('MaaEnd 目录为空或不存在。', 'MaaEnd 补丁工具', 'OK', 'Error') | Out-Null
@@ -942,7 +1016,7 @@ function Show-RestoreDialog {
 }
 
 function Get-ValidRootFromUi {
-    $root = $txtRoot.Text.Trim()
+    $root = Normalize-RootPath $txtRoot.Text
     if ([string]::IsNullOrWhiteSpace($root)) {
         Write-Log '错误：请先选择 MaaEnd 目录。'
         return $null
@@ -985,7 +1059,7 @@ $form.Controls.Add($btnBrowse)
 $grpStatus = New-Object System.Windows.Forms.GroupBox
 $grpStatus.Text = '补丁状态'
 $grpStatus.Location = New-Object System.Drawing.Point(12, 55)
-$grpStatus.Size = New-Object System.Drawing.Size(668, 220)
+$grpStatus.Size = New-Object System.Drawing.Size(668, 246)
 $form.Controls.Add($grpStatus)
 
 $lblVersion = New-Object System.Windows.Forms.Label
@@ -1029,6 +1103,12 @@ $lblLegacy.Text = '旧版制作兼容：-'
 $lblLegacy.Location = New-Object System.Drawing.Point(15, 178)
 $lblLegacy.AutoSize = $true
 $grpStatus.Controls.Add($lblLegacy)
+
+$lblZipline = New-Object System.Windows.Forms.Label
+$lblZipline.Text = '滑索隐藏选项：-'
+$lblZipline.Location = New-Object System.Drawing.Point(15, 204)
+$lblZipline.AutoSize = $true
+$grpStatus.Controls.Add($lblZipline)
 
 $lblSummary = New-Object System.Windows.Forms.Label
 $lblSummary.Text = '补丁状态：-'
@@ -1084,11 +1164,20 @@ $chkLegacyCrafting.Location = New-Object System.Drawing.Point(330, 178)
 $chkLegacyCrafting.AutoSize = $true
 $grpStatus.Controls.Add($chkLegacyCrafting)
 
+$chkZiplineAlways = New-Object System.Windows.Forms.CheckBox
+$chkZiplineAlways.Text = '解锁滑索「始终启用」隐藏选项'
+$chkZiplineAlways.Location = New-Object System.Drawing.Point(330, 204)
+$chkZiplineAlways.AutoSize = $true
+$grpStatus.Controls.Add($chkZiplineAlways)
+
+$toolTipZiplineAlways = New-Object System.Windows.Forms.ToolTip
+$toolTipZiplineAlways.SetToolTip($chkZiplineAlways, '官方在 MaaEnd 中隐藏了 ZiplineRouting 的 Always（始终启用）选项。勾选并应用后会在 MXU 的“寻路时使用滑索”下拉框中增加“始终启用”；默认仍是“跟随任务”，可随时撤销恢复隐藏。')
+
 # 日志
 $grpLog = New-Object System.Windows.Forms.GroupBox
 $grpLog.Text = '日志'
-$grpLog.Location = New-Object System.Drawing.Point(12, 287)
-$grpLog.Size = New-Object System.Drawing.Size(668, 228)
+$grpLog.Location = New-Object System.Drawing.Point(12, 313)
+$grpLog.Size = New-Object System.Drawing.Size(668, 200)
 $form.Controls.Add($grpLog)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
@@ -1096,7 +1185,7 @@ $txtLog.Multiline = $true
 $txtLog.ReadOnly = $true
 $txtLog.ScrollBars = 'Vertical'
 $txtLog.Location = New-Object System.Drawing.Point(12, 22)
-$txtLog.Size = New-Object System.Drawing.Size(640, 195)
+$txtLog.Size = New-Object System.Drawing.Size(640, 167)
 $grpLog.Controls.Add($txtLog)
 
 # 按钮
@@ -1251,22 +1340,32 @@ $btnApply.Add_Click({
         Write-Log "错误：$root 不是有效的 MaaEnd 目录（未找到 interface.json）。"
         return
     }
-    if (-not (Stop-MaaEndProcess -Root $root)) {
-        Write-Log '已中止补丁：MaaEnd/MXU 进程无法结束。'
-        return
+    Set-BusyState $true
+    try {
+        if (-not (Stop-MaaEndProcess -Root $root)) {
+            Write-Log '已中止补丁：MaaEnd/MXU 进程无法结束。'
+            return
+        }
+        if (Sync-PatchState -Root $root) {
+            Write-Log '补丁同步完成。MaaEnd 进程已结束，下次启动时生效。'
+        } else {
+            Write-Log '补丁同步失败。'
+        }
+    } finally {
+        Set-BusyState $false
+        Update-StatusDisplay
     }
-    if (Sync-PatchState -Root $root) {
-        Write-Log '补丁同步完成。MaaEnd 进程已结束，下次启动时生效。'
-    } else {
-        Write-Log '补丁同步失败。'
-    }
-    Update-StatusDisplay
 })
 
 $btnStart.Add_Click({
     $root = $txtRoot.Text.Trim()
-    Start-MaaEndApp -Root $root
-    Update-StatusDisplay
+    Set-BusyState $true
+    try {
+        Start-MaaEndApp -Root $root
+    } finally {
+        Set-BusyState $false
+        Update-StatusDisplay
+    }
 })
 
 $btnRestore.Add_Click({
@@ -1387,7 +1486,11 @@ $btnUnblockFiles.Add_Click({
     }
 })
 
-$txtRoot.Add_TextChanged({ Update-StatusDisplay })
+$txtRoot.Add_TextChanged({ Update-StatusDisplay -PreserveSelections })
+
+# 脚本通过 ScriptBlock 执行，顶层变量属于该 ScriptBlock 的本地作用域；
+# 因此用脚本级数组显式保存需要锁定的控件，避免 -Scope Script 找不到它们。
+$script:BusyControls = @($btnApply, $btnStart, $btnRestore, $btnRefresh, $btnCheckUpdate, $btnBlockDownload, $btnUnblockDownload, $btnUnblockFiles)
 
 # 初始化
 # 启动时检查管理员权限

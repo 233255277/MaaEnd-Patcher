@@ -279,6 +279,95 @@ test('parseJsonc 支持 BOM、行/块注释、字符串中的注释符号和尾�
   });
 });
 
+test('--zipline-always 解锁官方隐藏的 Always 选项，并可安全撤销', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'tasks', 'setting', 'Zipline.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    [
+      '{',
+      '  // 官方原始文件带有隐藏选项的注释',
+      '  "option": {',
+      '    "ZiplineRouting": {',
+      '      "type": "select",',
+      '      "cases": [',
+      '        { "name": "Auto", "label": "$option.ZiplineRouting.cases.Auto.label", "pipeline_override": { "X": { "attach": { "zipline": "auto" } } } },',
+      '        // 隐藏“始终启用”。',
+      '        // { "name": "Always", "label": "$option.ZiplineRouting.cases.Always.label" },',
+      '        { "name": "Never", "label": "$option.ZiplineRouting.cases.Never.label", "pipeline_override": { "X": { "attach": { "zipline": "never" } } } }',
+      '      ],',
+      '      "default_case": "Auto"',
+      '    }',
+      '  },',
+      '  "global_option": ["ZiplineRouting"],',
+      '  "extraField": { "keep": true },',
+      '}',
+    ].join('\n'),
+    'utf8'
+  );
+
+  assert.equal(runCli([root, '--zipline-always'], { logger: makeLogger() }), 0);
+  let data = readJson(file);
+  assert.deepEqual(
+    data.option.ZiplineRouting.cases.map((item) => item.name),
+    ['Auto', 'Always', 'Never']
+  );
+  assert.deepEqual(data.option.ZiplineRouting.cases[1], {
+    name: 'Always',
+    label: '$option.ZiplineRouting.cases.Always.label',
+    pipeline_override: {
+      MapNavigatorZiplinePreference: { attach: { zipline: 'always' } },
+    },
+  });
+  assert.equal(data.option.ZiplineRouting.default_case, 'Auto');
+  assert.deepEqual(data.extraField, { keep: true });
+  assert.ok(
+    fs
+      .readdirSync(path.join(root, 'cache', 'maaend-patcher-backup'))
+      .some((name) => name.endsWith('-Zipline.json')),
+    '应保留原始 Zipline.json 备份'
+  );
+
+  // 幂等
+  assert.equal(runCli([root, '--zipline-always'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(file).option.ZiplineRouting.cases.length, 3);
+
+  assert.equal(runCli([root, '--revert-zipline-always'], { logger: makeLogger() }), 0);
+  data = readJson(file);
+  assert.deepEqual(
+    data.option.ZiplineRouting.cases.map((item) => item.name),
+    ['Auto', 'Never']
+  );
+  assert.deepEqual(data.extraField, { keep: true });
+});
+
+test('--zipline-always 不重复添加，也不删除非本工具添加的 Always 选项', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'tasks', 'setting', 'Zipline.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeJson(file, {
+    option: {
+      ZiplineRouting: {
+        type: 'select',
+        cases: [
+          { name: 'Auto' },
+          { name: 'Always', label: 'native or custom', pipeline_override: { X: true } },
+          { name: 'Never' },
+        ],
+      },
+    },
+  });
+  const before = fs.readFileSync(file, 'utf8');
+  assert.equal(runCli([root, '--zipline-always'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(file).option.ZiplineRouting.cases.length, 3);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(runCli([root, '--revert-zipline-always'], { logger: makeLogger() }), 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+});
+
 test('旧版制作节点使用独立前缀，不与新版 Crafting 节点冲突', () => {
   const simple = buildLegacyCraftingNodes();
   const batch = buildLegacyBatchNodes();
@@ -605,6 +694,89 @@ test('切到调试版后旧版撤销自动更新仍恢复最初来源版本号',
   assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.3');
   assert.equal(runCli([root, '--revert-auto-update'], { logger: makeLogger() }), 0);
   assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+});
+
+test('状态切换与旧版 --auto-update 穿插后仍保留原始序号', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(runCli([root, '--auto-update'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.3');
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+});
+
+test('beta.0 的序号 0 可在状态切换中保留', (t) => {
+  const root = createReleaseFixture({ version: 'v3.6.0-beta.0' });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--version-status=debug'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.0');
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.0');
+});
+
+test('BETA/RC 大小写不影响自动更新判定与状态切换', (t) => {
+  const root = createReleaseFixture({ version: 'v3.6.0-BETA.3' });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(patcherModule.isAutoUpdateDisabled({ version: 'v3.6.0-BETA.3' }), false);
+  assert.equal(patcherModule.isAutoUpdateDisabled({ version: 'v3.6.0-RC.1' }), false);
+  assert.equal(patcherModule.getVersionStatus('v3.6.0-BETA.3'), 'beta');
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-BETA.3');
+});
+
+test('备份失败时中止写入并返回非零，不破坏原文件', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'cache'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'cache', 'maaend-patcher-backup'), 'not a directory');
+  const before = fs.readFileSync(path.join(root, 'interface.json'), 'utf8');
+  const logger = makeLogger();
+  assert.equal(runCli([root, '--auto-update'], { logger }), 1);
+  assert.equal(fs.readFileSync(path.join(root, 'interface.json'), 'utf8'), before);
+  assert.match(closeLogs(logger), /备份失败/);
+});
+
+test('版本状态元数据写入失败时回滚 interface.json 并返回非零', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'cache', 'maaend-patcher-version.json'), { recursive: true });
+  const before = fs.readFileSync(path.join(root, 'interface.json'), 'utf8');
+  const logger = makeLogger();
+  assert.equal(runCli([root, '--version-status=stable'], { logger }), 1);
+  assert.equal(fs.readFileSync(path.join(root, 'interface.json'), 'utf8'), before);
+  assert.match(closeLogs(logger), /切换版本状态失败/);
+});
+
+test('MaaEnd 更新传送相关文件结构后，撤销传送不会覆盖新版字段或删原生分支', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--teleport'], { logger: makeLogger() }), 0);
+
+  const itemFile = path.join(root, 'tasks', 'ItemTransfer.json');
+  const item = readJson(itemFile);
+  item.nativeField = 'new-native-value';
+  item.option.NativeNewOption = { type: 'switch' };
+  item.task[0].option.push('NativeNewOption');
+  writeJson(itemFile, item);
+
+  const nodesFile = path.join(root, 'resource', 'pipeline', 'nodes.json');
+  const nodes = readJson(nodesFile);
+  nodes.NativeNewNode = { next: [] };
+  nodes.ItemTransfer.description = 'native-updated';
+  writeJson(nodesFile, nodes);
+
+  assert.equal(runCli([root, '--revert-teleport'], { logger: makeLogger() }), 0);
+  const afterItem = readJson(itemFile);
+  assert.equal(afterItem.nativeField, 'new-native-value');
+  assert.ok(afterItem.option.NativeNewOption);
+  assert.ok(afterItem.task[0].option.includes('NativeNewOption'));
+  assert.ok(afterItem.option.AutoTeleport, '新版文件不匹配补丁后结构时应保持不动');
+  const afterNodes = readJson(nodesFile);
+  assert.ok(afterNodes.NativeNewNode);
+  assert.equal(afterNodes.ItemTransfer.description, 'native-updated');
+  assert.ok(afterNodes.ItemTransfer.next.includes('ItemTransferInBackpack'));
 });
 
 test('默认应用后最新 interface 备份仍为原始版本，供外置更新检查读取', (t) => {

@@ -36,7 +36,7 @@ try {
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('MaaEnd-Patcher-stage-' + [guid]::NewGuid().ToString('N'))
 try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'runtime') -Force | Out-Null
-    foreach ($name in @('maaend-patcher.js', 'maaend-check-update.js', 'MaaEndPatcherGUI.exe', '使用说明.txt')) {
+    foreach ($name in @('maaend-patcher.js', 'maaend-check-update.js', 'MaaEndPatcherGUI.exe', 'MaaEnd-Patcher-LICENSE.txt', '使用说明.txt')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $name) -Destination (Join-Path $stage $name) -Force
     }
     foreach ($name in @('node.exe', 'LICENSE', 'README.txt', 'launch-gui.vbs', 'MaaEndPatcherGUI.dat', 'MaaEndCacheBlock.ps1')) {

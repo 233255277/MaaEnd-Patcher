@@ -17,7 +17,7 @@ const {
 
 const projectRoot = path.resolve(__dirname, '..');
 const scriptPath = path.join(projectRoot, 'maaend-check-update.js');
-const GITHUB_API = 'https://api.github.com/repos/MaaEnd/MaaEnd/releases?per_page=30';
+const GITHUB_API = 'https://api.github.com/repos/MaaEnd/MaaEnd/releases?per_page=100';
 const MAAEND_SITE = 'https://maaend.com/';
 
 function makeTempDir(t, prefix = 'maaend-update-check-') {
@@ -258,11 +258,11 @@ test('compareVersions 忽略 build metadata、支持可选 v 前缀并安全处�
   assert.equal(compareVersions('bad', 'worse'), 0);
 });
 
-test('getOriginalVersion 按数字时间戳降序选择最新备份，而不是字典序', (t) => {
+test('getOriginalVersion 当前为官方版本时以当前版本为准，不被旧备份覆盖', (t) => {
   const root = makeTempDir(t);
-  writeBackup(root, '999', { version: '1.0.0-old' });
-  writeBackup(root, '1000', { version: '2.0.0-new' });
-  writeInterface(root, { version: '0.0.1-interface-should-not-win' });
+  writeBackup(root, '999', { version: 'v1.0.0' });
+  writeBackup(root, '1000', { version: 'v2.0.0' });
+  writeInterface(root, { version: 'v3.7.0' });
 
   const backupDir = path.join(root, 'cache', 'maaend-patcher-backup');
   fs.writeFileSync(
@@ -271,7 +271,11 @@ test('getOriginalVersion 按数字时间戳降序选择最新备份，而不是�
     'utf8'
   );
 
-  assert.equal(getOriginalVersion(root), '2.0.0-new');
+  assert.equal(getOriginalVersion(root), 'v3.7.0');
+  writeInterface(root, { version: 'v3.8.0-beta.2' });
+  assert.equal(getOriginalVersion(root), 'v3.8.0-beta.2');
+  writeInterface(root, { version: 'v3.8.0-rc.1' });
+  assert.equal(getOriginalVersion(root), 'v3.8.0-rc.1');
 });
 
 test('getOriginalVersion 跳过损坏、无 version 的备份，取最新有效备份并支持备份 BOM', (t) => {
@@ -281,10 +285,47 @@ test('getOriginalVersion 跳过损坏、无 version 的备份，取最新有效�
   writeBackup(root, '1999', { version: '' });
   writeBackup(root, '1998', { name: 'missing version' });
   writeBackup(root, '1997', { version: 'v3.2.1-beta.4' }, { bom: true });
-  writeBackup(root, '1500', { version: '1.0.0-older' });
-  writeInterface(root, { version: '9.9.9-custom.1' });
+  writeBackup(root, '1500', { version: 'v1.0.0' });
+  writeInterface(root, { version: 'v3.2.1-custom.1' });
 
   assert.equal(getOriginalVersion(root), 'v3.2.1-beta.4');
+});
+
+test('getOriginalVersion 当前为调试版时优先同 base 来源，缺失 interface 时按数字时间戳取最新备份', (t) => {
+  const debugRoot = makeTempDir(t);
+  // 状态切换会留下更新的正式版备份；原始公测版备份更早，但仍应作为来源。
+  writeBackup(debugRoot, '1000', { version: 'v3.6.0-beta.5' });
+  writeBackup(debugRoot, '2000', { version: 'v3.6.0' });
+  writeBackup(debugRoot, '1500', { version: 'v3.5.0' });
+  writeInterface(debugRoot, { version: 'v3.6.0-custom.1' });
+  assert.equal(getOriginalVersion(debugRoot), 'v3.6.0-beta.5');
+
+  const fallbackRoot = makeTempDir(t);
+  writeBackup(fallbackRoot, '999', { version: 'v1.0.0' });
+  writeBackup(fallbackRoot, '1000', { version: 'v2.0.0' });
+  assert.equal(getOriginalVersion(fallbackRoot), 'v2.0.0');
+});
+
+test('getOriginalVersion 官方升级后旧备份与旧状态记录不会把当前版本误报成旧 beta', (t) => {
+  const root = makeTempDir(t);
+  writeBackup(root, '1000', { version: 'v3.6.0-beta.3' });
+  writeInterface(root, { version: 'v3.6.0-custom.3' });
+  fs.writeFileSync(
+    path.join(root, 'cache', 'maaend-patcher-version.json'),
+    JSON.stringify({
+      sourceVersion: 'v3.6.0-beta.3',
+      baseVersion: '3.6.0',
+      preNum: 3,
+      status: 'debug',
+      currentVersion: 'v3.6.0-custom.3',
+    }),
+    'utf8'
+  );
+  assert.equal(getOriginalVersion(root), 'v3.6.0-beta.3');
+
+  // 官方更新覆盖 interface.json 后，当前已是正式版，必须直接使用当前版本。
+  writeInterface(root, { version: 'v3.7.0' });
+  assert.equal(getOriginalVersion(root), 'v3.7.0');
 });
 
 test('getOriginalVersion 没有有效备份时回退 interface.json 并处理 BOM 与 -custom.N', (t) => {
@@ -354,9 +395,9 @@ test('getOriginalVersion 按版本状态记录区分正式版、公测版与调�
   writeInterface(root, { version: 'v3.6.0-beta.3' });
   assert.equal(getOriginalVersion(root), 'v3.6.0-beta.3');
 
-  // 当前 interface 版本与记录不一致（例如用户手动改了版本）时忽略记录
+  // 当前 interface 已是可比较的正式版时，直接以当前版本为准（例如官方升级覆盖）。
   writeInterface(root, { version: 'v9.9.9' });
-  assert.equal(getOriginalVersion(root), 'v3.6.0');
+  assert.equal(getOriginalVersion(root), 'v9.9.9');
 });
 
 test('findWindowsAsset 优先 zip，并过滤非 Windows 或非 x64 资产', () => {
@@ -567,6 +608,52 @@ test('CLI 公测频道在正式版已发布时选择更新的正式版，不再�
   assert.equal(info.releaseNote, '正式版发布说明');
   assert.equal(info.downloadUrl, 'https://example.invalid/stable360.zip');
   assert.match(info.note, /^$/);
+});
+
+test('GitHub 正式频道不接受仅有 beta 或被误标为正式版的预发布 tag', (t) => {
+  for (const prereleaseFlag of [true, false]) {
+    const root = makeTempDir(t);
+    writeInterface(root, { version: 'v3.6.0' });
+    const stub = createFetchStub(t, {
+      github: {
+        status: 200,
+        body: [
+          {
+            tag_name: 'v3.7.0-beta.1',
+            prerelease: prereleaseFlag,
+            draft: false,
+            body: '',
+            assets: [],
+          },
+        ],
+      },
+    });
+    const result = stub.runCli([root, 'stable', '--source', 'github']);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /正式版/);
+  }
+});
+
+test('GitHub 公测频道只接受正式版、beta 与 rc，不把 nightly/alpha/custom 当公测', (t) => {
+  const root = makeTempDir(t);
+  writeInterface(root, { version: 'v1.0.0' });
+  const stub = createFetchStub(t, {
+    github: {
+      status: 200,
+      body: [
+        { tag_name: 'v3.7.0-nightly.1', prerelease: true, draft: false, body: '', assets: [] },
+        { tag_name: 'v3.7.0-alpha.1', prerelease: true, draft: false, body: '', assets: [] },
+        { tag_name: 'v3.7.0-custom.1', prerelease: true, draft: false, body: '', assets: [] },
+        { tag_name: 'v3.6.0', prerelease: false, draft: false, body: '正式版', assets: [] },
+      ],
+    },
+  });
+  const result = stub.runCli([root, 'beta', '--source', 'github']);
+  assert.equal(result.status, 0, result.stderr);
+  const info = JSON.parse(result.stdout);
+  assert.equal(info.latest, 'v3.6.0');
+  assert.equal(info.channel, 'beta');
 });
 
 test('CLI 在 interface.json 缺失但存在有效备份时仍能完成检查', (t) => {
@@ -1025,4 +1112,91 @@ test('CLI 自动方式带 --cdk 时重试到 MirrorChyan 会传递 CDK；显式 
   assert.equal(result2.stdout, '');
   assert.match(result2.stderr, /GitHub/);
   assert.equal(stub2.calls().length, 1);
+});
+
+test('CDK 即使回显在成功响应字段、非 JSON 正文或 fetch 异常中也不会泄露', (t) => {
+  const secret = 'SUPER-SECRET-CDK';
+  const root = makeTempDir(t);
+  writeInterface(root, { version: '1.0.0' });
+
+  const echoStub = createFetchStub(t, {
+    mirrorCom: {
+      status: 200,
+      body: {
+        code: 0,
+        msg: `echo ${secret}`,
+        data: {
+          version_name: 'v2.4.0',
+          release_note: `更新说明回显 ${secret}`,
+          url: `https://example.invalid/download?cdk=${encodeURIComponent(secret)}`,
+          filesize: 10,
+        },
+      },
+    },
+  });
+  const echoResult = echoStub.runCli([root, '--source', 'mirror', '--cdk', secret]);
+  assert.equal(echoResult.status, 0, echoResult.stderr);
+  assert.ok(!echoResult.stdout.includes(secret), '成功输出不得包含 CDK');
+  assert.ok(!echoResult.stderr.includes(secret), 'stderr 不得包含 CDK');
+  assert.ok(!echoResult.stdout.includes(encodeURIComponent(secret)), 'URL 编码后的 CDK 也不得输出');
+  const echoInfo = JSON.parse(echoResult.stdout);
+  assert.match(echoInfo.releaseNote, /\*\*\*/);
+  assert.match(echoInfo.downloadUrl, /\*\*\*/);
+
+  const badJsonStub = createFetchStub(t, {
+    mirrorCom: { status: 200, body: `<html>not json ${secret}</html>`, contentType: 'text/html' },
+    mirrorNet: { status: 200, body: `<html>not json ${secret}</html>`, contentType: 'text/html' },
+  });
+  const badJsonResult = badJsonStub.runCli([root, '--source', 'mirror', '--cdk', secret]);
+  assert.equal(badJsonResult.status, 1);
+  assert.equal(badJsonResult.stdout, '');
+  assert.ok(!badJsonResult.stderr.includes(secret), 'JSON 解析失败信息不得回显 CDK');
+  assert.match(badJsonResult.stderr, /JSON 无效/);
+
+  const throwMessage = `request failed https://mirrorchyan.com/api/resources/MaaEnd/latest?cdk=${encodeURIComponent(secret)}`;
+  const throwStub = createFetchStub(t, {
+    mirrorCom: { throw: throwMessage },
+    mirrorNet: { throw: throwMessage },
+  });
+  const throwResult = throwStub.runCli([root, '--source', 'mirror', '--cdk', secret]);
+  assert.equal(throwResult.status, 1);
+  assert.equal(throwResult.stdout, '');
+  assert.ok(!throwResult.stderr.includes(secret), 'fetch 异常信息不得回显 CDK');
+  assert.ok(!throwResult.stderr.includes(encodeURIComponent(secret)), 'URL 编码 CDK 也不得输出');
+});
+
+test('更新检查支持 JSONC interface 与自定义 mirrorchyan_rid', (t) => {
+  const root = makeTempDir(t);
+  writeJsonFile(
+    path.join(root, 'assets', 'interface.json'),
+    '{\n  // 源码布局允许 JSONC 注释\n  "version": "v1.0.0",\n  "mirrorchyan_rid": "MaaEnd_exec",\n}\n'
+  );
+  assert.equal(getOriginalVersion(root), 'v1.0.0');
+
+  const stub = createFetchStub(t, {
+    mirrorCom: {
+      status: 200,
+      body: { code: 0, data: { version_name: 'v1.0.0', update_type: 'full', filesize: 0 } },
+    },
+  });
+  const result = stub.runCli([root, '--source', 'mirror', '--cdk', 'TEST-CDK']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).current, 'v1.0.0');
+  const url = new URL(stub.calls()[0]);
+  assert.equal(url.pathname, '/api/resources/MaaEnd_exec/latest');
+});
+
+test('当前版本为 DEBUG_VERSION 或非法版本时明确报错且不发起更新请求', (t) => {
+  for (const version of ['DEBUG_VERSION', 'not-a-version']) {
+    const root = makeTempDir(t);
+    writeInterface(root, { version });
+    const stub = createFetchStub(t, {
+      github: { status: 200, body: githubReleases },
+    });
+    const result = stub.runCli([root, '--source', 'github']);
+    assert.equal(result.status, 1, version);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /无法比较|不是可比较|当前版本号/);
+    assert.deepEqual(stub.calls(), [], `${version} 不应发起网络请求`);
+  }
 });
