@@ -1,6 +1,6 @@
 # MaaEnd-Patcher
 
-MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的外置补丁/管理工具。
+MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的外置补丁工具。
 
 ## 功能
 
