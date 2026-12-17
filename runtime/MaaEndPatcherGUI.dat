@@ -764,7 +764,7 @@ function Sync-PatchState {
         $desiredDelay = [int]$numConnectDelay.Value
         $currentDelay = [int]$s.ConnectDelay
         if (($desiredDelay -ne $currentDelay) -or ($desiredDelay -eq 5 -and $s.ConnectDelayConfigured)) {
-            Write-Log '将修改 MXU 配置中的“连接前稳定等待”；请确保 MXU 已退出，否则修改可能被运行中的 MXU 覆盖。'
+            Write-Log '将修改 MXU 配置中的「连接前稳定等待」；请确保 MXU 已退出，否则修改可能被运行中的 MXU 覆盖。'
             $actions += "--connect-delay=$desiredDelay"
         }
     }
@@ -776,7 +776,69 @@ function Sync-PatchState {
     if (-not $needsPatch) {
         Write-Log '当前补丁状态与开关一致，将检查并解除 Windows 文件阻止标记。'
     }
-    return Invoke-Patcher -Root $Root -Actions $actions
+    if (-not (Invoke-Patcher -Root $Root -Actions $actions)) {
+        return $false
+    }
+
+    # patcher 对“缺少文件/结构不匹配”等情况会跳过并返回 0；仅凭退出码无法知道功能是否真正生效。
+    # 同步后重新读取实际状态，逐项核对是否达到界面选择，未达成则明确失败并阻止启动。
+    $after = Get-PatchStatus -Root $Root
+    $problems = @()
+    $expectedVersionLabel = [string]$cmbVersionStatus.SelectedItem
+    $actualVersionLabel = Get-VersionStatusLabel -Version $after.Version
+    if ($actualVersionLabel -ne $expectedVersionLabel) {
+        $problems += "版本状态应为「$expectedVersionLabel」，实际为「$actualVersionLabel」"
+    }
+
+    $teleportNow = ($after.AutoTeleport -like '已恢复*') -and ($after.NodesReady -eq '已就绪')
+    if ([bool]$chkTeleport.Checked -ne [bool]$teleportNow) {
+        $problems += "库存转移移除强制传送未达到勾选状态（当前：$($after.AutoTeleport)，流程：$($after.NodesReady)）"
+    }
+
+    if ($chkLocalHotkey.Checked) {
+        if (($after.LocalHotkey -ne '仅前台（已应用）') -and ($after.LocalHotkey -ne '仅前台（原生默认）')) {
+            $problems += "快捷键仅前台未生效（当前：$($after.LocalHotkey)）"
+        }
+    } elseif ($after.LocalHotkey -eq '仅前台（已应用）') {
+        $problems += '快捷键补丁尚未撤销'
+    }
+
+    if ([bool]$chkLaunchOrder.Checked -ne ($after.LaunchTasks -eq '已启用')) {
+        $problems += "启动游戏任务链未达到勾选状态（当前：$($after.LaunchTasks)）"
+    }
+
+    if ($chkLegacyCrafting.Checked) {
+        if (($after.LegacyCrafting -ne '已启用') -and ($after.LegacyCrafting -ne '已原生支持')) {
+            $problems += "旧版制作兼容未启用（当前：$($after.LegacyCrafting)）"
+        }
+    } elseif ($after.LegacyCrafting -eq '已启用') {
+        $problems += '旧版制作兼容补丁尚未撤销'
+    }
+
+    if ([bool]$chkZiplineAlways.Checked -ne ($after.ZiplineAlways -eq '已解锁')) {
+        $problems += "滑索始终启用选项未达到勾选状态（当前：$($after.ZiplineAlways)）"
+    }
+
+    if ($s.MxuConfigPresent) {
+        $expectedDelay = [int]$numConnectDelay.Value
+        if (-not $after.MxuConfigPresent) {
+            $problems += '连接前等待设置未生效（找不到 MXU 配置文件）'
+        } elseif ([int]$after.ConnectDelay -ne $expectedDelay) {
+            $problems += "连接前等待应为 $expectedDelay 秒，实际为 $($after.ConnectDelay) 秒"
+        }
+    }
+
+    if ($problems.Count -gt 0) {
+        Write-Log "补丁同步校验失败，以下项目未达到界面选择状态：$($problems -join '；')"
+        [System.Windows.Forms.MessageBox]::Show(
+            "补丁同步未完全生效：`n`n- $($problems -join "`n- ")`n`n请查看日志中的具体原因；启动 MaaEnd 已中止。",
+            'MaaEnd 补丁工具',
+            'OK',
+            'Warning'
+        ) | Out-Null
+        return $false
+    }
+    return $true
 }
 
 function Invoke-CheckUpdate {
