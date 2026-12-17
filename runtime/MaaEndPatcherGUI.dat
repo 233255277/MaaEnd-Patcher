@@ -4,7 +4,8 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # 工具自身目录：启动器通过 MAAEND_PATCHER_TOOL_HOME 传入；否则按脚本所在目录推导（兼容 runtime 目录布局）。
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$scriptDir = ''
+if ($MyInvocation.MyCommand.Path) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 $script:ToolRoot = if ($scriptDir -and ((Split-Path -Leaf $scriptDir) -ieq 'runtime')) { Split-Path -Parent $scriptDir } else { $scriptDir }
 if (-not [string]::IsNullOrWhiteSpace($env:MAAEND_PATCHER_TOOL_HOME) -and (Test-Path -LiteralPath $env:MAAEND_PATCHER_TOOL_HOME -PathType Container)) {
     $script:ToolRoot = $env:MAAEND_PATCHER_TOOL_HOME.TrimEnd('\', '/')
