@@ -13,7 +13,7 @@ If Not fso.FileExists(guiPath) Then
 End If
 
 Set env = shell.Environment("PROCESS")
-env("MAAEND_PATCHER_HOME") = rootDir
+env("MAAEND_PATCHER_TOOL_HOME") = rootDir
 env("MAAEND_PATCHER_GUI") = guiPath
 
 powerShellExe = fso.BuildPath(shell.ExpandEnvironmentStrings("%SystemRoot%"), "System32\WindowsPowerShell\v1.0\powershell.exe")

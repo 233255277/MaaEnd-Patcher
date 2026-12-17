@@ -28,6 +28,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'patcher.test.js 测试失败。' }
     & $node 'tests\update-check.test.js'
     if ($LASTEXITCODE -ne 0) { throw 'update-check.test.js 测试失败。' }
+    & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File 'tests\gui-settings.test.ps1'
+    if ($LASTEXITCODE -ne 0) { throw 'gui-settings.test.ps1 测试失败。' }
 } finally {
     Pop-Location
 }

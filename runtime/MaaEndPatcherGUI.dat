@@ -3,16 +3,18 @@
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# 默认 MaaEnd 目录：优先使用启动器传入的目录，否则取脚本所在目录（兼容 runtime 目录布局）
+# 工具自身目录：启动器通过 MAAEND_PATCHER_TOOL_HOME 传入；否则按脚本所在目录推导（兼容 runtime 目录布局）。
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:ToolRoot = if ($scriptDir -and ((Split-Path -Leaf $scriptDir) -ieq 'runtime')) { Split-Path -Parent $scriptDir } else { $scriptDir }
+if (-not [string]::IsNullOrWhiteSpace($env:MAAEND_PATCHER_TOOL_HOME) -and (Test-Path -LiteralPath $env:MAAEND_PATCHER_TOOL_HOME -PathType Container)) {
+    $script:ToolRoot = $env:MAAEND_PATCHER_TOOL_HOME.TrimEnd('\', '/')
+}
+$script:ExplicitHomeOverride = $false
 if (-not [string]::IsNullOrWhiteSpace($env:MAAEND_PATCHER_HOME) -and (Test-Path -LiteralPath $env:MAAEND_PATCHER_HOME -PathType Container)) {
     $script:DefaultRoot = $env:MAAEND_PATCHER_HOME.TrimEnd('\', '/')
+    $script:ExplicitHomeOverride = $true
 } else {
-    $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-    if ($scriptDir -and ((Split-Path -Leaf $scriptDir) -ieq 'runtime')) {
-        $script:DefaultRoot = Split-Path -Parent $scriptDir
-    } else {
-        $script:DefaultRoot = $scriptDir
-    }
+    $script:DefaultRoot = $script:ToolRoot
 }
 $script:PatcherName = 'maaend-patcher.js'
 $script:PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -28,6 +30,170 @@ function Normalize-RootPath {
         if ($without.Length -gt 0) { return $without }
     }
     return $value
+}
+
+function Get-PatcherSettingsPath {
+    $base = [string]$env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = [string]$env:APPDATA }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = $script:ToolRoot }
+    return (Join-Path $base 'MaaEndPatcher\settings.json')
+}
+
+function Read-PatcherSettings {
+    $path = Get-PatcherSettingsPath
+    if (-not (Test-FilePath $path)) { return @{} }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
+        $data = $raw | ConvertFrom-Json
+        $map = @{}
+        if ($data) {
+            foreach ($property in $data.PSObject.Properties) { $map[$property.Name] = $property.Value }
+        }
+        return $map
+    } catch {
+        return @{}
+    }
+}
+
+function Write-PatcherSettings {
+    param([hashtable]$Settings)
+    try {
+        $path = Get-PatcherSettingsPath
+        $dir = Split-Path -Parent $path
+        if (-not (Test-DirectoryPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $json = $Settings | ConvertTo-Json -Depth 6
+        $tmp = "$path.tmp"
+        [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-SavedRootInfo {
+    $settings = Read-PatcherSettings
+    $raw = [string]$settings['lastRoot']
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @{ Raw = ''; Path = $null } }
+    $path = Normalize-RootPath $raw
+    if ((Test-DirectoryPath $path) -and (Find-InterfacePath -Root $path)) {
+        return @{ Raw = $raw; Path = $path }
+    }
+    return @{ Raw = $raw; Path = $null }
+}
+
+function Save-RootPath {
+    param([string]$Root)
+    $normalized = Normalize-RootPath $Root
+    if (-not $normalized -or -not (Test-DirectoryPath $normalized) -or -not (Find-InterfacePath -Root $normalized)) { return $false }
+    if ($script:LastSavedRoot -and ($script:LastSavedRoot -ieq $normalized)) { return $true }
+    $settings = Read-PatcherSettings
+    $settings['lastRoot'] = $normalized
+    $settings['updatedAt'] = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
+    if (Write-PatcherSettings -Settings $settings) {
+        $script:LastSavedRoot = $normalized
+        return $true
+    }
+    return $false
+}
+
+function Get-ProjectNameForRoot {
+    param([string]$Root)
+    $interfacePath = Find-InterfacePath -Root $Root
+    if ($interfacePath) {
+        $data = Get-JsonFile $interfacePath
+        if ($data -and $data.name) {
+            $name = [string]$data.name
+            if ($name -match '^[A-Za-z0-9_.-]+$') { return $name }
+        }
+    }
+    return 'MaaEnd'
+}
+
+# 与 MXU 官方 utils/secretCrypto.ts 相同的 XOR + Base64 混淆方式（防随手窥视，非强加密）。
+function ConvertTo-ObfuscatedSecret {
+    param([string]$PlainText, [string]$KeyMaterial)
+    if ([string]::IsNullOrEmpty($PlainText)) { return '' }
+    $key = [Text.Encoding]::UTF8.GetBytes($KeyMaterial)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($PlainText)
+    $out = New-Object byte[] $bytes.Length
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $out[$i] = [byte]($bytes[$i] -bxor $key[$i % $key.Length])
+    }
+    return [Convert]::ToBase64String($out)
+}
+
+function ConvertFrom-ObfuscatedSecret {
+    param([string]$Encoded, [string]$KeyMaterial)
+    if ([string]::IsNullOrWhiteSpace($Encoded)) { return '' }
+    try {
+        $key = [Text.Encoding]::UTF8.GetBytes($KeyMaterial)
+        $bytes = [Convert]::FromBase64String($Encoded)
+        for ($i = 0; $i -lt $bytes.Length; $i++) {
+            $bytes[$i] = [byte]($bytes[$i] -bxor $key[$i % $key.Length])
+        }
+        return [Text.Encoding]::UTF8.GetString($bytes)
+    } catch {
+        return ''
+    }
+}
+
+function Get-MxuConfigFileForRoot {
+    param([string]$Root, [string]$ProjectName)
+    $interfacePath = Find-InterfacePath -Root $Root
+    $assetRoot = if ($interfacePath) { Split-Path -Parent $interfacePath } else { $Root }
+    $names = @("mxu-$ProjectName.json", 'mxu-MaaEnd.json', 'mxu.json') | Select-Object -Unique
+    foreach ($dir in @($Root, $assetRoot)) {
+        foreach ($name in $names) {
+            $candidate = Join-Path $dir "config\$name"
+            if (Test-FilePath $candidate) { return $candidate }
+        }
+    }
+    return $null
+}
+
+function Get-CdkForRoot {
+    param([string]$Root)
+    $projectName = Get-ProjectNameForRoot -Root $Root
+    $key = "MXU-CDK-$projectName"
+    $configFile = Get-MxuConfigFileForRoot -Root $Root -ProjectName $projectName
+    if ($configFile) {
+        $config = Get-JsonFile $configFile
+        if ($config -and $config.settings -and $config.settings.mirrorChyan) {
+            $mirror = $config.settings.mirrorChyan
+            if ($mirror.cdkEncrypted) {
+                $plain = ConvertFrom-ObfuscatedSecret -Encoded ([string]$mirror.cdkEncrypted) -KeyMaterial $key
+                if ($plain) { return @{ Cdk = $plain.Trim(); Source = 'mxu' } }
+            }
+            if ($mirror.cdk) { return @{ Cdk = ([string]$mirror.cdk).Trim(); Source = 'mxu' } }
+        }
+    }
+    $settings = Read-PatcherSettings
+    if (([string]$settings['mirrorChyanCdkProject'] -eq $projectName) -and $settings['mirrorChyanCdkEncrypted']) {
+        $plain = ConvertFrom-ObfuscatedSecret -Encoded ([string]$settings['mirrorChyanCdkEncrypted']) -KeyMaterial $key
+        if ($plain) { return @{ Cdk = $plain.Trim(); Source = 'patcher' } }
+    }
+    return @{ Cdk = ''; Source = '' }
+}
+
+function Save-CdkForRoot {
+    param([string]$Root, [string]$Cdk)
+    if ([string]::IsNullOrWhiteSpace($Cdk)) { return $false }
+    $projectName = Get-ProjectNameForRoot -Root $Root
+    $key = "MXU-CDK-$projectName"
+    $settings = Read-PatcherSettings
+    $settings['mirrorChyanCdkEncrypted'] = ConvertTo-ObfuscatedSecret -PlainText $Cdk.Trim() -KeyMaterial $key
+    $settings['mirrorChyanCdkProject'] = $projectName
+    return (Write-PatcherSettings -Settings $settings)
+}
+
+function Clear-StoredCdkForRoot {
+    $settings = Read-PatcherSettings
+    if (-not $settings.ContainsKey('mirrorChyanCdkEncrypted') -and -not $settings.ContainsKey('mirrorChyanCdkProject')) { return $true }
+    $settings.Remove('mirrorChyanCdkEncrypted')
+    $settings.Remove('mirrorChyanCdkProject')
+    return (Write-PatcherSettings -Settings $settings)
 }
 
 # 备份文件 -> 目标相对路径（用于还原）
@@ -378,6 +544,23 @@ function Update-StatusDisplay {
         $chkZiplineAlways.Checked = ($s.ZiplineAlways -eq '已解锁')
     }
     $script:LastStatusRoot = $normalizedRoot
+    [void](Save-RootPath -Root $normalizedRoot)
+
+    # 仅在切换到另一个目录时载入对应 CDK，避免刷新状态覆盖用户正在编辑/清空的输入。
+    if ($script:LastCdkRoot -ine $normalizedRoot) {
+        $cdkInfo = Get-CdkForRoot -Root $normalizedRoot
+        if ($cdkInfo.Cdk) {
+            $txtCdk.Text = $cdkInfo.Cdk
+            if ($cdkInfo.Source -eq 'mxu') {
+                Write-Log '已从 MXU 配置读取并解密已保存的 CDK，自动填入 CDK 输入框。'
+            } elseif ($cdkInfo.Source -eq 'patcher') {
+                Write-Log '已载入本工具保存的 CDK。'
+            }
+        } elseif ($script:LastCdkRoot) {
+            $txtCdk.Text = ''
+        }
+        $script:LastCdkRoot = $normalizedRoot
+    }
 
     $net = Get-NetworkMeteredStatus
     $lblNetwork.Text = "按流量计费的连接：$($net.Detail)"
@@ -596,6 +779,16 @@ function Invoke-CheckUpdate {
             'Warning'
         ) | Out-Null
         return
+    }
+
+    # 记住用户输入的 CDK：采用与 MXU 官方相同的 XOR + Base64 方案保存在用户设置中，
+    # 不写入项目目录/日志；清空输入并用非 Mirror 方式检查时清除本工具保存的 CDK。
+    if ($cdkText) {
+        if (-not (Save-CdkForRoot -Root $Root -Cdk $cdkText)) {
+            Write-Log '提示：无法保存 CDK 到用户设置文件（不影响本次检查）。'
+        }
+    } elseif ($sourceArg -ne 'mirror') {
+        [void](Clear-StoredCdkForRoot)
     }
 
     # 计费网络提醒
@@ -1046,7 +1239,19 @@ $form.Controls.Add($lblRoot)
 $txtRoot = New-Object System.Windows.Forms.TextBox
 $txtRoot.Location = New-Object System.Drawing.Point(110, 15)
 $txtRoot.Size = New-Object System.Drawing.Size(470, 23)
-$txtRoot.Text = $script:DefaultRoot
+$script:LastSavedRoot = $null
+$script:LastCdkRoot = $null
+$script:StartupRootMessage = ''
+$savedRootInfo = Get-SavedRootInfo
+$initialTargetRoot = $script:DefaultRoot
+if (-not $script:ExplicitHomeOverride -and $savedRootInfo.Path) {
+    $initialTargetRoot = $savedRootInfo.Path
+    $script:LastSavedRoot = $initialTargetRoot
+    $script:StartupRootMessage = "已恢复上次使用的 MaaEnd 目录：$initialTargetRoot"
+} elseif ($savedRootInfo.Raw -and -not $savedRootInfo.Path) {
+    $script:StartupRootMessage = "上次使用的 MaaEnd 目录已不可用，已回退到：$initialTargetRoot（原记录：$($savedRootInfo.Raw)）"
+}
+$txtRoot.Text = $initialTargetRoot
 $form.Controls.Add($txtRoot)
 
 $btnBrowse = New-Object System.Windows.Forms.Button
@@ -1513,6 +1718,7 @@ if (-not (Test-IsAdministrator)) {
 Update-StatusDisplay
 Write-Log 'MaaEnd 补丁管理工具已启动。'
 Write-Log "默认目录：$script:DefaultRoot"
+if ($script:StartupRootMessage) { Write-Log $script:StartupRootMessage }
 
 # 自动阻止计费网络下载：默认每 60 秒检查一次，周期可在界面修改
 $script:autoTimer = New-Object System.Windows.Forms.Timer

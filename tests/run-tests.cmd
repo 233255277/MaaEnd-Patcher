@@ -24,5 +24,9 @@ echo === Running update-check tests ===
 "%NODE_EXE%" "tests\update-check.test.js"
 if errorlevel 1 exit /b 1
 
+echo === Running GUI settings tests ===
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests\gui-settings.test.ps1"
+if errorlevel 1 exit /b 1
+
 echo [OK] All tests passed.
 exit /b 0

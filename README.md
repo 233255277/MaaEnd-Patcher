@@ -17,7 +17,12 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
   - 旧版任务使用独立的 `MaaEndPatcherLegacyCrafting_*` / `MaaEndPatcherLegacyBatch_*` 节点前缀，不覆盖、不禁用新版流程；批量制作优先使用新版奖励确认锚点，保留旧版 OCR 兜底
 - **解锁滑索「始终启用」隐藏选项**：MaaEnd 官方在 `tasks/setting/Zipline.json` 中注释隐藏了 `ZiplineRouting` 的 `Always`（始终启用）选项，但中文/英文等界面文案仍保留；勾选应用后，MXU 的「寻路时使用滑索」下拉框会多出「始终启用」。默认仍为「跟随任务」，不会替用户自动改选项；可随时取消勾选恢复官方隐藏状态
 - **快捷键仅 MaaEnd 前台生效**：关闭全局快捷键（需手动勾选，默认不启用；MaaEnd 原生已是仅前台时显示“仅前台（原生默认）”，不会默认勾选或改写配置）
-- **外置更新检查**：支持「自动」（GitHub Releases API → MaaEnd 官网 → MirrorChyan 三级回退）、GitHub、MaaEnd 官网、Mirror酱（MirrorChyan，需用户填写 CDK）四种方式；Mirror酱方式在填写有效 CDK 且发现新版本时会返回带时效的下载链接；CDK 不保存、不写入日志或输出
+- **外置更新检查**：支持「自动」（GitHub Releases API → MaaEnd 官网 → MirrorChyan 三级回退）、GitHub、MaaEnd 官网、Mirror酱（MirrorChyan，需用户填写 CDK）四种方式；Mirror酱方式在填写有效 CDK 且发现新版本时会返回带时效的下载链接；CDK 不写入日志或输出，保存与复用方式见下一条
+- **记住上次目录与 CDK**
+  - 自动把上次使用的 MaaEnd 目录记录到 `%LOCALAPPDATA%\MaaEndPatcher\settings.json`，下次启动自动恢复；目录被移动/删除时自动回退到工具目录并提示
+  - CDK 优先读取 MXU 官方配置 `config/mxu-<name>.json`（或 `mxu.json`）中保存的 `settings.mirrorChyan.cdkEncrypted`，按 MXU 官方规则（`MXU-CDK-<项目名>` 作为密钥的 XOR + Base64）还原，用户无需重复输入
+  - 在本工具新输入的 CDK 也会以同一官方 XOR + Base64 方案保存在上述用户设置文件中，不写入日志、项目目录或 MaaEnd 目录；清空 CDK 输入框并用“自动 / GitHub / MaaEnd 官网”方式检查更新时会清除本工具保存的值
+  - XOR + Base64 只是与 MXU 官方一致的混淆存储（防配置文件随手窥视，不是强加密）；请妥善保护 Windows 账户与本地配置
 - **计费网络检测与自动阻止下载**：显示“按流量计费的连接：是/否/未知/未检测到使用/无法获取”；自动阻止默认开启，启动即检查并每 60 秒检测一次（周期可自定义），检测到计费网络且具备管理员权限时会自动阻止更新缓存写入；取消勾选或退出工具不会自动解除已有阻止，可用「恢复允许下载更新包」手动恢复
 - **可靠还原**：修改文件前自动备份（interface import 与独立 pipeline 文件通过补丁结构安全移除）；各功能支持取消勾选独立撤销，撤销前会核对新版文件结构，避免覆盖 MaaEnd 更新后的内容
 
@@ -31,6 +36,7 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
 - `tools/build-release.ps1` — 开发脚本：重新编译无控制台启动器、运行全部测试并生成不含测试的发布包（不随发布包分发；需先把发布包中的 `runtime\node.exe` 放到 `runtime`，并具备 .NET Framework 4 的 `csc.exe`）
 - `runtime/` — 随包内置的 Node.js 运行时与 GUI 内部运行文件，无需用户安装或启动
 - `使用说明.txt` — 面向用户的详细说明
+- 用户配置（不在发布包内）：`%LOCALAPPDATA%\MaaEndPatcher\settings.json` — 记录上次 MaaEnd 目录与本工具保存的混淆 CDK
 
 ## 使用
 
@@ -61,7 +67,7 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
   - 「MaaEnd 官网」：只检查官网版本号
   - 「Mirror酱（CDK）」：只通过 MirrorChyan API 检查；**必须填写右侧 CDK 输入框**，输入内容以密码掩码显示
 - 发现新版本时结果框会显示下载链接（GitHub 无匹配 Windows x64 资产或 Mirror酱未返回链接时可能没有下载地址）；Mirror酱检查会携带 CDK 请求最新版本并直接取回下载链接，因此可能占用当日下载额度并触发 7003「CDK 今日下载次数已达上限」（提示明日再试，不自动重试）；订阅方案以 Mirror酱官网当前说明为准
-- GUI 中 CDK 只通过临时环境变量传给本次 Node 检查子进程，不保存到配置、不显示在日志/标准输出中；过期、错误、类型不匹配、今日下载次数达上限、封禁等错误会给出中文提示并脱敏 CDK（核心脚本保留仅供内部/测试使用的 `--cdk` 参数，不建议在命令行中传递 CDK）
+- GUI 中 CDK 只通过临时环境变量传给本次 Node 检查子进程，不显示在日志/标准输出中；需要复用时按 MXU 官方相同的 XOR + Base64 方案保存在用户设置或读取 MXU 已保存值（详见上一条）。过期、错误、类型不匹配、今日下载次数达上限、封禁等错误会给出中文提示并脱敏 CDK（核心脚本保留仅供内部/测试使用的 `--cdk` 参数，不建议在命令行中传递 CDK）
 
 ## 兼容性与已知限制
 
