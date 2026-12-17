@@ -181,9 +181,29 @@ function Assert-RedirectLinksMatch {
     }
 }
 
+function Assert-NoMergeConflicts {
+    # 源目录与重定向目录都存在且需要合并时，先检查同名项；
+    # 有任何冲突就在修改任何文件前中止，避免 Move-Item -Force 覆盖已有数据或半途失败。
+    foreach ($name in $subDirs) {
+        $src = Join-Path $cacheDir $name
+        $dst = Join-Path $redirectRoot $name
+        $item = Get-EntryItem $src
+        if (-not $item -or (Test-IsReparsePoint $item) -or -not (Test-DirectoryPath $dst)) {
+            continue
+        }
+        foreach ($entry in @(Get-ChildItem -LiteralPath $src -Force -ErrorAction SilentlyContinue)) {
+            $conflict = Join-Path $dst $entry.Name
+            if (Get-EntryItem $conflict) {
+                throw "合并冲突：$name/$($entry.Name) 同时存在于 cache 与重定向目录。为避免覆盖已有数据，已中止且未修改任何文件；请先手动确认并移走其中一个后再试。"
+            }
+        }
+    }
+}
+
 function Invoke-CacheBlock {
     # 先做完整预检：任何已有重解析点目标不符都会在修改文件/ACL 前中止。
     Assert-RedirectLinksMatch
+    Assert-NoMergeConflicts
 
     # 1. 创建外部重定向根目录
     New-Item -ItemType Directory -Path $redirectRoot -Force | Out-Null
