@@ -73,6 +73,7 @@ const REVERT_FEATURE_FLAGS = [
   'revert-launch-order',
   'revert-legacy-crafting',
   'revert-zipline-always',
+  'revert-connect-delay',
 ];
 const KNOWN_FLAGS = new Set([...APPLY_FEATURE_FLAGS, ...REVERT_FEATURE_FLAGS, 'help']);
 
@@ -352,6 +353,18 @@ function versionStatusLabel(status) {
   if (status === 'beta') return '公测版';
   if (status === 'debug') return '调试版';
   return status;
+}
+
+function normalizeConnectDelay(value) {
+  const raw = String(value === undefined || value === null ? '' : value).trim();
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`无效的连接前等待秒数 "${value}"：请填写 0–60 的整数`);
+  }
+  const seconds = Number(raw);
+  if (!Number.isInteger(seconds) || seconds < 0 || seconds > 60) {
+    throw new Error(`无效的连接前等待秒数 "${value}"：请填写 0–60 的整数`);
+  }
+  return seconds;
 }
 
 function deepEqualJson(a, b) {
@@ -1701,6 +1714,88 @@ class Patcher {
     return { name: 'zipline-always-revert', patched: true };
   }
 
+  patchConnectDelay(seconds) {
+    const value = normalizeConnectDelay(seconds);
+    const file = this.getHotkeyConfigFile();
+    if (!file) {
+      this.log.warn('未找到 MXU 配置文件（config/mxu-MaaEnd.json 或 config/mxu.json），跳过连接前等待设置');
+      return { name: 'connect-delay', skipped: true, reason: 'missing-config' };
+    }
+    const data = this.readJson(file);
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      !data.settings ||
+      typeof data.settings !== 'object' ||
+      Array.isArray(data.settings)
+    ) {
+      this.log.warn('MXU 配置文件缺少 settings 对象，跳过连接前等待设置');
+      return { name: 'connect-delay', skipped: true, reason: 'bad-structure' };
+    }
+    const hasField = Object.prototype.hasOwnProperty.call(data.settings, 'preActionConnectDelaySec');
+    const existing = hasField ? data.settings.preActionConnectDelaySec : undefined;
+    if (value === 5) {
+      if (!hasField || existing === null) {
+        this.log.info('MXU 连接前等待已是默认 5 秒，跳过');
+        return { name: 'connect-delay', skipped: true, reason: 'already-default' };
+      }
+    } else if (existing === value) {
+      this.log.info(`MXU 连接前等待已是 ${value} 秒，跳过`);
+      return { name: 'connect-delay', skipped: true, reason: 'already-set' };
+    }
+
+    const backup = this.backupFile(file);
+    try {
+      if (value === 5) delete data.settings.preActionConnectDelaySec;
+      else data.settings.preActionConnectDelaySec = value;
+      this.writeJson(file, data);
+    } catch (err) {
+      try {
+        fs.copyFileSync(backup, file);
+      } catch (_) {
+        // 恢复失败时保留原始异常
+      }
+      throw err;
+    }
+    if (value === 5) {
+      this.log.info('已移除 MXU 连接前等待覆盖值，恢复默认 5 秒（需重启 MXU 生效）');
+    } else {
+      this.log.info(`已将 MXU 连接前稳定等待设为 ${value} 秒（需重启 MXU 生效）`);
+    }
+    return { name: 'connect-delay', patched: true };
+  }
+
+  revertConnectDelay() {
+    const file = this.getHotkeyConfigFile();
+    if (!file) {
+      this.log.warn('未找到 MXU 配置文件，跳过恢复连接前等待默认值');
+      return { name: 'connect-delay-revert', skipped: true, reason: 'missing-config' };
+    }
+    const data = this.readJson(file);
+    if (!data || typeof data !== 'object' || !data.settings || typeof data.settings !== 'object') {
+      return { name: 'connect-delay-revert', skipped: true, reason: 'bad-structure' };
+    }
+    if (!Object.prototype.hasOwnProperty.call(data.settings, 'preActionConnectDelaySec')) {
+      this.log.info('MXU 连接前等待已是默认值，无需恢复');
+      return { name: 'connect-delay-revert', skipped: true, reason: 'already-default' };
+    }
+    const backup = this.backupFile(file);
+    try {
+      delete data.settings.preActionConnectDelaySec;
+      this.writeJson(file, data);
+    } catch (err) {
+      try {
+        fs.copyFileSync(backup, file);
+      } catch (_) {
+        // 恢复失败时保留原始异常
+      }
+      throw err;
+    }
+    this.log.info('已移除 MXU 连接前等待覆盖值，恢复默认 5 秒（需重启 MXU 生效）');
+    return { name: 'connect-delay-revert', patched: true };
+  }
+
   revertInterface() {
     const file = this.resolveInterfaceFile();
     if (!file) {
@@ -2143,6 +2238,7 @@ function parseArgs(argv) {
   const flags = [];
   let help = false;
   let versionStatus = null;
+  let connectDelay = null;
   for (let index = 0; index < argv.length; index++) {
     const arg = String(argv[index]);
     if (arg === '--help' || arg === '-h' || arg === '/?') {
@@ -2158,6 +2254,15 @@ function parseArgs(argv) {
       versionStatus = normalizeVersionStatus(arg.slice('--version-status='.length));
       continue;
     }
+    if (arg === '--connect-delay') {
+      if (index + 1 >= argv.length) throw new Error('--connect-delay 缺少秒数');
+      connectDelay = normalizeConnectDelay(argv[++index]);
+      continue;
+    }
+    if (arg.startsWith('--connect-delay=')) {
+      connectDelay = normalizeConnectDelay(arg.slice('--connect-delay='.length));
+      continue;
+    }
     if (arg.startsWith('--')) {
       const name = arg.slice(2).toLowerCase();
       if (!KNOWN_FLAGS.has(name)) throw new Error(`未知参数: ${arg}`);
@@ -2171,10 +2276,14 @@ function parseArgs(argv) {
   if (versionStatus && (flags.includes('auto-update') || flags.includes('all'))) {
     throw new Error('--version-status 不能与 --auto-update 或 --all 同时使用');
   }
+  if (connectDelay !== null && flags.includes('revert-connect-delay')) {
+    throw new Error('不能同时设置和撤销连接前等待（--connect-delay / --revert-connect-delay）');
+  }
   return {
     root: rootArg !== null ? path.resolve(rootArg) : DEFAULT_ROOT,
     flags: new Set(flags),
     versionStatus,
+    connectDelay,
     help,
   };
 }
@@ -2185,7 +2294,8 @@ function printUsage(logger = log) {
       '用法: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
       '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --zipline-always  --unblock-files  --all',
       '版本状态: --version-status <stable|beta|debug>（正式版/公测版/调试版），不能与 --auto-update 同用',
-      '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting  --revert-zipline-always',
+      '隐藏设置: --connect-delay <0-60>（MXU 连接前稳定等待秒数，默认 5；5 会移除覆盖值）',
+      '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting  --revert-zipline-always  --revert-connect-delay',
       '不带功能参数时默认应用 auto-update、teleport、launch-order、legacy-crafting，并清除 Windows 下载来源阻止标记（local-hotkey 需显式指定）。',
       '仅解除 Windows 文件阻止标记可单独运行: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] --unblock-files',
     ].join('\n')
@@ -2218,7 +2328,9 @@ function runCli(argv, options = {}) {
 
   const flags = parsed.flags;
   const applyRequested =
-    Boolean(parsed.versionStatus) || [...flags].some((f) => APPLY_FEATURE_FLAGS.includes(f));
+    Boolean(parsed.versionStatus) ||
+    parsed.connectDelay !== null ||
+    [...flags].some((f) => APPLY_FEATURE_FLAGS.includes(f));
   const revertRequested = [...flags].some((f) => REVERT_FEATURE_FLAGS.includes(f));
   const wantAll = flags.has('all');
   const applyByFlag = {
@@ -2246,6 +2358,7 @@ function runCli(argv, options = {}) {
     'revert-launch-order': 'launch-order',
     'revert-legacy-crafting': 'legacy-crafting',
     'revert-zipline-always': 'zipline-always',
+    'revert-connect-delay': 'connect-delay',
   };
   const revertedFeatures = new Set();
   for (const [flag, feature] of Object.entries(revertByFlag)) {
@@ -2282,6 +2395,7 @@ function runCli(argv, options = {}) {
       ['revert-launch-order', 'launch-order-revert', () => patcher.revertLaunchOrder()],
       ['revert-legacy-crafting', 'legacy-crafting-revert', () => patcher.revertLegacyCrafting()],
       ['revert-zipline-always', 'zipline-always-revert', () => patcher.revertZiplineAlways()],
+      ['revert-connect-delay', 'connect-delay-revert', () => patcher.revertConnectDelay()],
     ];
     for (const [flag, fallback, fn] of tasks) {
       if (!flags.has(flag)) continue;
@@ -2352,6 +2466,9 @@ function runCli(argv, options = {}) {
   if (applyByFlag['launch-order']) apply('launch-order', () => patcher.patchLaunchOrder());
   if (applyByFlag['legacy-crafting']) apply('legacy-crafting', () => patcher.patchLegacyCrafting());
   if (applyByFlag['zipline-always']) apply('zipline-always', () => patcher.patchZiplineAlways());
+  if (parsed.connectDelay !== null) {
+    apply('connect-delay', () => patcher.patchConnectDelay(parsed.connectDelay));
+  }
   if (applyByFlag['local-hotkey']) apply('local-hotkey', () => patcher.patchLocalHotkey());
 
   if (applyResults.length > 0) {

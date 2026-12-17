@@ -365,6 +365,9 @@ function Get-PatchStatus {
         LaunchTasks    = '未启用'
         LegacyCrafting = '未启用'
         ZiplineAlways  = '未检测到'
+        MxuConfigPresent      = $false
+        ConnectDelay          = 5
+        ConnectDelayConfigured = $false
         Patched        = $false
     }
     if (-not $status.Exists) { return $status }
@@ -421,6 +424,15 @@ function Get-PatchStatus {
         if (Test-FilePath $p) { $cfgFile = $p; break }
     }
     $cfg = if ($cfgFile) { Get-JsonFile $cfgFile } else { $null }
+    if ($cfgFile) { $status.MxuConfigPresent = $true }
+    if ($cfg -and $cfg.settings -and $null -ne $cfg.settings.preActionConnectDelaySec) {
+        $delayValue = 0
+        if ([int]::TryParse([string]$cfg.settings.preActionConnectDelaySec, [ref]$delayValue) -and
+            $delayValue -ge 0 -and $delayValue -le 60) {
+            $status.ConnectDelay = $delayValue
+            $status.ConnectDelayConfigured = $true
+        }
+    }
     if ($cfg -and $cfg.settings -and $cfg.settings.hotkeys) {
         if ($cfg.settings.hotkeys.globalEnabled -eq $false) {
             # 区分“MaaEnd 原生仅前台”和“本工具曾经应用过快捷键补丁”：
@@ -511,6 +523,8 @@ function Update-StatusDisplay {
         $lblLaunch.Text = '启动游戏任务：-'
         $lblLegacy.Text = '旧版制作兼容：-'
         $lblZipline.Text = '滑索隐藏选项：-'
+        $numConnectDelay.Enabled = $false
+        $lblConnectHint.Text = '秒（目录无效）'
         $lblSummary.Text = '补丁状态：目录无效'
         $lblAdmin.Text = "权限：$adminText"
         $lblAdmin.ForeColor = if ($isAdmin) { [System.Drawing.Color]::ForestGreen } else { [System.Drawing.Color]::Firebrick }
@@ -527,6 +541,12 @@ function Update-StatusDisplay {
     $lblLaunch.Text = "启动游戏任务：$($s.LaunchTasks)"
     $lblLegacy.Text = "旧版制作兼容：$($s.LegacyCrafting)"
     $lblZipline.Text = "滑索隐藏选项：$($s.ZiplineAlways)"
+    $numConnectDelay.Enabled = [bool]$s.MxuConfigPresent
+    if ($s.MxuConfigPresent) {
+        $lblConnectHint.Text = '秒（默认 5，修改需重启 MXU）'
+    } else {
+        $lblConnectHint.Text = '秒（未找到 MXU 配置文件）'
+    }
     $lblAdmin.Text = "权限：$adminText"
     $lblAdmin.ForeColor = if ($isAdmin) { [System.Drawing.Color]::ForestGreen } else { [System.Drawing.Color]::Firebrick }
     if ($s.Patched) {
@@ -543,6 +563,7 @@ function Update-StatusDisplay {
         $chkLaunchOrder.Checked = ($s.LaunchTasks -eq '已启用')
         $chkLegacyCrafting.Checked = ($s.LegacyCrafting -eq '已启用')
         $chkZiplineAlways.Checked = ($s.ZiplineAlways -eq '已解锁')
+        $numConnectDelay.Value = [decimal]$s.ConnectDelay
     }
     $script:LastStatusRoot = $normalizedRoot
     [void](Save-RootPath -Root $normalizedRoot)
@@ -737,6 +758,15 @@ function Sync-PatchState {
         $actions += '--zipline-always'
     } elseif (-not $chkZiplineAlways.Checked -and $ziplineUnlocked) {
         $actions += '--revert-zipline-always'
+    }
+
+    if ($s.MxuConfigPresent) {
+        $desiredDelay = [int]$numConnectDelay.Value
+        $currentDelay = [int]$s.ConnectDelay
+        if (($desiredDelay -ne $currentDelay) -or ($desiredDelay -eq 5 -and $s.ConnectDelayConfigured)) {
+            Write-Log '将修改 MXU 配置中的“连接前稳定等待”；请确保 MXU 已退出，否则修改可能被运行中的 MXU 覆盖。'
+            $actions += "--connect-delay=$desiredDelay"
+        }
     }
 
     $needsPatch = $actions.Count -gt 0
@@ -1265,7 +1295,7 @@ $form.Controls.Add($btnBrowse)
 $grpStatus = New-Object System.Windows.Forms.GroupBox
 $grpStatus.Text = '补丁状态'
 $grpStatus.Location = New-Object System.Drawing.Point(12, 55)
-$grpStatus.Size = New-Object System.Drawing.Size(668, 246)
+$grpStatus.Size = New-Object System.Drawing.Size(668, 272)
 $form.Controls.Add($grpStatus)
 
 $lblVersion = New-Object System.Windows.Forms.Label
@@ -1315,6 +1345,12 @@ $lblZipline.Text = '滑索隐藏选项：-'
 $lblZipline.Location = New-Object System.Drawing.Point(15, 204)
 $lblZipline.AutoSize = $true
 $grpStatus.Controls.Add($lblZipline)
+
+$lblConnectDelay = New-Object System.Windows.Forms.Label
+$lblConnectDelay.Text = '连接前等待：'
+$lblConnectDelay.Location = New-Object System.Drawing.Point(15, 230)
+$lblConnectDelay.AutoSize = $true
+$grpStatus.Controls.Add($lblConnectDelay)
 
 $lblSummary = New-Object System.Windows.Forms.Label
 $lblSummary.Text = '补丁状态：-'
@@ -1379,11 +1415,29 @@ $grpStatus.Controls.Add($chkZiplineAlways)
 $toolTipZiplineAlways = New-Object System.Windows.Forms.ToolTip
 $toolTipZiplineAlways.SetToolTip($chkZiplineAlways, '官方在 MaaEnd 中隐藏了 ZiplineRouting 的 Always（始终启用）选项。勾选并应用后会在 MXU 的“寻路时使用滑索”下拉框中增加“始终启用”；默认仍是“跟随任务”，可随时撤销恢复隐藏。')
 
+$numConnectDelay = New-Object System.Windows.Forms.NumericUpDown
+$numConnectDelay.Minimum = 0
+$numConnectDelay.Maximum = 60
+$numConnectDelay.Value = 5
+$numConnectDelay.Location = New-Object System.Drawing.Point(330, 226)
+$numConnectDelay.Size = New-Object System.Drawing.Size(60, 25)
+$grpStatus.Controls.Add($numConnectDelay)
+
+$lblConnectHint = New-Object System.Windows.Forms.Label
+$lblConnectHint.Text = '秒（默认 5，修改需重启 MXU）'
+$lblConnectHint.Location = New-Object System.Drawing.Point(400, 230)
+$lblConnectHint.AutoSize = $true
+$grpStatus.Controls.Add($lblConnectHint)
+
+# MXU 未公开配置 preActionConnectDelaySec（默认 5 秒）：前置动作就绪/ADB 连接成功后、连接前的稳定等待。
+$toolTipConnectDelay = New-Object System.Windows.Forms.ToolTip
+$toolTipConnectDelay.SetToolTip($numConnectDelay, 'MXU 隐藏配置 settings.preActionConnectDelaySec（0–60 秒，默认 5）。调大可缓解启动慢、窗口未就绪导致的连接/识别失败；调小可加快启动。修改前请退出 MXU，应用后需重启 MXU；设为 5 会移除覆盖值恢复默认。')
+
 # 日志
 $grpLog = New-Object System.Windows.Forms.GroupBox
 $grpLog.Text = '日志'
-$grpLog.Location = New-Object System.Drawing.Point(12, 313)
-$grpLog.Size = New-Object System.Drawing.Size(668, 200)
+$grpLog.Location = New-Object System.Drawing.Point(12, 339)
+$grpLog.Size = New-Object System.Drawing.Size(668, 174)
 $form.Controls.Add($grpLog)
 
 $txtLog = New-Object System.Windows.Forms.TextBox
@@ -1391,7 +1445,7 @@ $txtLog.Multiline = $true
 $txtLog.ReadOnly = $true
 $txtLog.ScrollBars = 'Vertical'
 $txtLog.Location = New-Object System.Drawing.Point(12, 22)
-$txtLog.Size = New-Object System.Drawing.Size(640, 167)
+$txtLog.Size = New-Object System.Drawing.Size(640, 141)
 $grpLog.Controls.Add($txtLog)
 
 # 按钮

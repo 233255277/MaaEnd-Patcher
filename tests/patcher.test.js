@@ -368,6 +368,68 @@ test('--zipline-always 不重复添加，也不删除非本工具添加的 Alway
   assert.equal(fs.readFileSync(file, 'utf8'), before);
 });
 
+test('--connect-delay 设置/恢复 MXU 隐藏连接等待，并保留其它配置', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile, {
+    settings: { theme: 'dark', hotkeys: { globalEnabled: true } },
+    instances: [{ id: 'instance-1', name: '日常' }],
+  });
+  const beforeVersion = readJson(path.join(root, 'interface.json')).version;
+
+  assert.equal(runCli([root, '--connect-delay=10'], { logger: makeLogger() }), 0);
+  let config = readJson(configFile);
+  assert.equal(config.settings.preActionConnectDelaySec, 10);
+  assert.equal(config.settings.theme, 'dark');
+  assert.equal(config.settings.hotkeys.globalEnabled, true);
+  assert.deepEqual(config.instances, [{ id: 'instance-1', name: '日常' }]);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, beforeVersion);
+
+  // 幂等
+  assert.equal(runCli([root, '--connect-delay', '10'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 10);
+
+  // 设回 5 秒等同默认：移除覆盖字段，但保留其它设置
+  assert.equal(runCli([root, '--connect-delay=5'], { logger: makeLogger() }), 0);
+  config = readJson(configFile);
+  assert.equal(config.settings.preActionConnectDelaySec, undefined);
+  assert.equal(config.settings.theme, 'dark');
+  assert.equal(config.settings.hotkeys.globalEnabled, true);
+  assert.ok(
+    fs
+      .readdirSync(path.join(root, 'cache', 'maaend-patcher-backup'))
+      .some((name) => name.endsWith('-mxu-MaaEnd.json')),
+    '应保留原始 MXU 配置备份'
+  );
+});
+
+test('--connect-delay 参数范围、撤销标志和 --revert-connect-delay 行为正确', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile, { settings: { preActionConnectDelaySec: 12, theme: 'light' } });
+  assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, undefined);
+  assert.equal(readJson(configFile).settings.theme, 'light');
+  assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+
+  assert.equal(runCli([root, '--connect-delay=-1'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--connect-delay=61'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--connect-delay=abc'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--connect-delay=1.5'], { logger: makeLogger() }), 1);
+  assert.equal(
+    runCli([root, '--connect-delay=10', '--revert-connect-delay'], { logger: makeLogger() }),
+    1
+  );
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, undefined);
+
+  // 缺少 MXU 配置文件时跳过而非失败
+  const noConfigRoot = createReleaseFixture();
+  t.after(() => fs.rmSync(noConfigRoot, { recursive: true, force: true }));
+  assert.equal(runCli([noConfigRoot, '--connect-delay=10'], { logger: makeLogger() }), 0);
+});
+
 test('旧版制作节点使用独立前缀，不与新版 Crafting 节点冲突', () => {
   const simple = buildLegacyCraftingNodes();
   const batch = buildLegacyBatchNodes();
