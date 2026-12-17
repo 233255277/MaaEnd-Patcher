@@ -531,6 +531,82 @@ test('各功能可独立撤销且不会破坏其它补丁或新版任务', (t) =
   assert.equal(config.settings.theme, 'dark');
 });
 
+test('--version-status 在正式版、公测版、调试版之间切换并保留版本序号', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const metaPath = path.join(root, 'cache', 'maaend-patcher-version.json');
+
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  let intf = readJson(path.join(root, 'interface.json'));
+  assert.equal(intf.version, 'v3.6.0');
+  let meta = readJson(metaPath);
+  assert.equal(meta.sourceVersion, 'v3.6.0-beta.3');
+  assert.equal(meta.preNum, 3);
+  assert.equal(meta.status, 'stable');
+  assert.equal(meta.currentVersion, 'v3.6.0');
+
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  intf = readJson(path.join(root, 'interface.json'));
+  assert.equal(intf.version, 'v3.6.0-beta.3');
+  assert.equal(readJson(metaPath).status, 'beta');
+
+  assert.equal(runCli([root, '--version-status=debug'], { logger: makeLogger() }), 0);
+  intf = readJson(path.join(root, 'interface.json'));
+  assert.equal(intf.version, 'v3.6.0-custom.3');
+  meta = readJson(metaPath);
+  assert.equal(meta.status, 'debug');
+  assert.equal(meta.currentVersion, 'v3.6.0-custom.3');
+
+  // 切回正式版后再次切到调试版，应仍保留原始序号 3
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(runCli([root, '--version-status=debug'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.3');
+  // 再切回公测版，应恢复原始的公测版本号
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+  // 状态已一致时幂等
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+});
+
+test('--version-status 能从旧版 -custom.N 补丁恢复原始公测版，并拒绝非法参数', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--auto-update'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.3');
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+
+  const before = readJson(path.join(root, 'interface.json')).version;
+  assert.equal(runCli([root, '--version-status=alpha'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--version-status', 'stable', '--auto-update'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--version-status'], { logger: makeLogger() }), 1);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, before);
+});
+
+test('官方 rc 预发布版归类为公测版，切回时保留原 rc 版本号', (t) => {
+  const root = createReleaseFixture({ version: 'v3.6.0-rc.1' });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(patcherModule.getVersionStatus('v3.6.0-rc.1'), 'beta');
+  assert.equal(patcherModule.getVersionStatus('v3.6.0-beta.2'), 'beta');
+  assert.equal(patcherModule.getVersionStatus('v3.6.0-custom.2'), 'debug');
+  assert.equal(patcherModule.getVersionStatus('v3.6.0'), 'stable');
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0');
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-rc.1');
+});
+
+test('切到调试版后旧版撤销自动更新仍恢复最初来源版本号', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(runCli([root, '--version-status=debug'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.3');
+  assert.equal(runCli([root, '--revert-auto-update'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+});
+
 test('默认应用后最新 interface 备份仍为原始版本，供外置更新检查读取', (t) => {
   const root = createReleaseFixture();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -684,7 +760,7 @@ test('支持同一次调用中混合应用与撤销不同功能（GUI 同步场�
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   assert.equal(runCli([root, '--all'], { logger: makeLogger() }), 0);
   // 模拟 GUI：用户取消“解除启动游戏置顶限制”和“快捷键仅前台生效”，
-  // 同时重新勾选“修改版本后缀”（先撤销自动更新，再应用回来）。
+  // 同时重新应用版本后缀相关的自动更新补丁（先撤销，再应用回来）。
   const logger = makeLogger();
   assert.equal(
     runCli(
@@ -778,6 +854,37 @@ test('--unblock-files 清除 Windows Mark-of-the-Web，不修改文件内容也�
   const again = unblockZoneIdentifiers(root, { logger: makeLogger() });
   assert.equal(again.removed, 0);
   assert.equal(again.failed, 0);
+});
+
+test('--unblock-files 同时清除补丁工具自身目录的 Mark-of-the-Web', (t) => {
+  if (process.platform !== 'win32') return t.skip('仅 Windows NTFS 附加数据流');
+  const root = createReleaseFixture();
+  const toolRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'maaend-tool-self-unblock-'));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(toolRoot, { recursive: true, force: true });
+  });
+  const ownRuntime = path.join(toolRoot, 'runtime');
+  fs.mkdirSync(ownRuntime, { recursive: true });
+  const ownFile = path.join(ownRuntime, 'node.exe');
+  fs.writeFileSync(ownFile, 'tool-own-file', 'utf8');
+  fs.writeFileSync(`${ownFile}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n');
+  const target = path.join(root, 'resource', 'pipeline', 'nodes.json');
+  fs.writeFileSync(`${target}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n');
+
+  const logger = makeLogger();
+  assert.equal(
+    runCli([root, '--unblock-files'], { logger, toolRoot }),
+    0,
+    closeLogs(logger)
+  );
+  assert.throws(() => fs.statSync(`${ownFile}:Zone.Identifier`), { code: 'ENOENT' });
+  assert.equal(fs.readFileSync(ownFile, 'utf8'), 'tool-own-file');
+  assert.throws(() => fs.statSync(`${target}:Zone.Identifier`), { code: 'ENOENT' });
+  const output = closeLogs(logger);
+  const unblockLines = output.split('\n').filter((line) => line.includes('Windows 下载来源阻止标记：扫描'));
+  assert.equal(unblockLines.length, 2);
+  assert.match(unblockLines.join('\n'), /解除 1 个/);
 });
 
 test('默认应用同时清除 Windows Mark-of-the-Web', (t) => {

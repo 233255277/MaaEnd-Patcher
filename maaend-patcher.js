@@ -3,8 +3,10 @@
  * MaaEnd 外置补丁工具
  *
  * 功能（可独立开关）：
- *  1. --auto-update
- *     将 interface.json 的版本号改为 -custom 预发布版，让 MXU 跳过“启动时自动检查并下载更新”。
+ *  1. --auto-update / --version-status
+ *     --auto-update 保留旧行为：改为 -custom.N，让 MXU 跳过自动更新；
+ *     --version-status 在正式版（vX.Y.Z）、公测版（vX.Y.Z-beta.N）与
+ *     调试版（vX.Y.Z-custom.N）之间切换，并记录来源版本号。
  *  2. --teleport
  *     恢复 ItemTransfer 的“自动传送至推荐地点 (AutoTeleport)”开关，默认关闭。
  *  3. --local-hotkey
@@ -16,7 +18,7 @@
  *     在新版 Crafting 之外，恢复旧版“直接制作游戏当前选中物品”的简易制作与批量简易制作。
  *
  * 用法：
- *   node maaend-patcher.js [MaaEnd安装目录] [功能参数...]
+ *   runtime\node.exe maaend-patcher.js [MaaEnd安装目录] [功能参数...]
  * 不带功能参数时，默认应用 auto-update、teleport、launch-order、legacy-crafting。
  * 不传目录时，默认使用脚本所在目录。
  */
@@ -27,6 +29,7 @@ const path = require('path');
 
 const DEFAULT_ROOT = __dirname;
 const BACKUP_RELATIVE = path.join('cache', 'maaend-patcher-backup');
+const VERSION_META_RELATIVE = path.join('cache', 'maaend-patcher-version.json');
 
 const LEGACY_TASK_FILE = 'MaaEndPatcherLegacyCrafting.json';
 const LEGACY_PIPELINE_FILE = 'MaaEndPatcherLegacyCrafting.json';
@@ -305,6 +308,45 @@ function getPreReleaseNumber(versionStr) {
     if (/^\d+$/.test(parts[i])) return Number(parts[i]);
   }
   return 1;
+}
+
+function parseVersionForStatus(value) {
+  const raw = String(value || '').trim();
+  if (raw === 'DEBUG_VERSION') return { base: '', prerelease: null, debug: true };
+  const m = raw
+    .replace(/^v/i, '')
+    .match(/^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/);
+  if (!m) return null;
+  return { base: m[1], prerelease: m[2] || null, debug: false };
+}
+
+function getVersionStatus(value) {
+  const parsed = parseVersionForStatus(value);
+  if (!parsed) return null;
+  if (parsed.debug) return 'debug';
+  if (!parsed.prerelease) return 'stable';
+  const tags = parsed.prerelease.split('.');
+  if (tags.some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc')) return 'beta';
+  return 'debug';
+}
+
+function normalizeVersionStatus(value) {
+  const raw = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+  if (raw === 'stable' || raw === '正式版') return 'stable';
+  if (raw === 'beta' || raw === '公测版') return 'beta';
+  if (raw === 'debug' || raw === 'prerelease' || raw === 'pre-release' || raw === 'custom') {
+    return 'debug';
+  }
+  throw new Error(
+    `无效的版本状态 "${value}"：仅支持 stable（正式版）、beta（公测版）、debug（调试版）`
+  );
+}
+
+function versionStatusLabel(status) {
+  if (status === 'stable') return '正式版';
+  if (status === 'beta') return '公测版';
+  if (status === 'debug') return '调试版';
+  return status;
 }
 
 const AUTO_TELEPORT_OPTION = {
@@ -827,6 +869,164 @@ class Patcher {
     this.backupDir = path.join(this.root, BACKUP_RELATIVE);
   }
 
+  getVersionMetaFile() {
+    return path.join(this.root, VERSION_META_RELATIVE);
+  }
+
+  readVersionMeta() {
+    const file = this.getVersionMetaFile();
+    if (!fs.existsSync(file)) return null;
+    try {
+      const data = this.readJson(file);
+      if (!data || typeof data !== 'object') return null;
+      return {
+        sourceVersion: typeof data.sourceVersion === 'string' ? data.sourceVersion : '',
+        baseVersion: typeof data.baseVersion === 'string' ? data.baseVersion : '',
+        preNum: Number.isInteger(data.preNum) && data.preNum > 0 ? data.preNum : 1,
+        status: typeof data.status === 'string' ? data.status : '',
+        currentVersion: typeof data.currentVersion === 'string' ? data.currentVersion : '',
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  writeVersionMeta(meta) {
+    try {
+      const metaFile = this.getVersionMetaFile();
+      fs.mkdirSync(path.dirname(metaFile), { recursive: true });
+      this.writeJson(metaFile, meta);
+    } catch (err) {
+      this.log.warn('写入版本状态记录失败（仍会修改版本号）:', err.message);
+    }
+  }
+
+  findStatusSourceVersion(file, baseVersion) {
+    const backups = this.listBackups(path.basename(file)).slice().reverse();
+    for (const backup of backups) {
+      try {
+        const data = this.readJson(backup.file);
+        const parsed = parseVersionForStatus(data.version);
+        if (!parsed || parsed.base !== baseVersion) continue;
+        // 原始版本应是正式版、beta 或 rc，而不是旧工具写入的 custom/调试后缀。
+        if (
+          !parsed.prerelease ||
+          parsed.prerelease
+            .split('.')
+            .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc')
+        ) {
+          return String(data.version);
+        }
+      } catch (_) {
+        // 跳过损坏备份
+      }
+    }
+    return `v${baseVersion}`;
+  }
+
+  switchVersionStatus(status) {
+    const file = this.resolveInterfaceFile();
+    if (!file) {
+      this.log.warn('未找到 interface.json，跳过版本状态切换');
+      return { name: 'version-status', skipped: true, reason: 'missing' };
+    }
+    const targetStatus = normalizeVersionStatus(status);
+    const data = this.readJson(file);
+    const currentVersion = String(data.version || '');
+    const parsed = parseVersionForStatus(currentVersion);
+    if (!parsed || !parsed.base) {
+      this.log.warn('无法识别版本号，跳过版本状态切换:', data.version);
+      return { name: 'version-status', skipped: true, reason: 'bad-version' };
+    }
+    const currentStatus = getVersionStatus(currentVersion);
+    if (currentStatus === targetStatus) {
+      this.log.info(`版本状态已是「${versionStatusLabel(targetStatus)}」（version=${currentVersion}），跳过`);
+      return { name: 'version-status', skipped: true, reason: 'already-status' };
+    }
+
+    const base = parsed.base;
+    let meta = this.readVersionMeta();
+    if (
+      meta &&
+      !(
+        meta.baseVersion === base &&
+        (meta.currentVersion === currentVersion || meta.sourceVersion === currentVersion)
+      )
+    ) {
+      meta = null;
+    }
+
+    let sourceVersion;
+    let preNum;
+    if (meta) {
+      sourceVersion = meta.sourceVersion || currentVersion;
+      preNum = meta.preNum || getPreReleaseNumber(sourceVersion);
+    } else if (currentStatus === 'debug') {
+      sourceVersion = this.findStatusSourceVersion(file, base);
+      const sourceParsed = parseVersionForStatus(sourceVersion);
+      preNum =
+        sourceParsed && sourceParsed.prerelease
+          ? getPreReleaseNumber(sourceVersion)
+          : getPreReleaseNumber(currentVersion);
+    } else {
+      sourceVersion = currentVersion;
+      preNum = getPreReleaseNumber(currentVersion);
+    }
+
+    let targetVersion;
+    if (targetStatus === 'stable') {
+      targetVersion = `v${base}`;
+    } else if (targetStatus === 'beta') {
+      const sourceParsed = parseVersionForStatus(sourceVersion);
+      if (
+        sourceParsed &&
+        sourceParsed.prerelease &&
+        sourceParsed.prerelease
+          .split('.')
+          .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc')
+      ) {
+        targetVersion = sourceVersion;
+      } else {
+        targetVersion = `v${base}-beta.${preNum}`;
+      }
+    } else {
+      const sourceParsed = parseVersionForStatus(sourceVersion);
+      const sourceIsPreview =
+        sourceParsed &&
+        sourceParsed.prerelease &&
+        !sourceParsed.prerelease
+          .split('.')
+          .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc');
+      targetVersion = sourceIsPreview ? sourceVersion : `v${base}-custom.${preNum}`;
+    }
+
+    if (targetVersion === currentVersion) {
+      this.log.info(`版本状态已是「${versionStatusLabel(targetStatus)}」（version=${currentVersion}），跳过`);
+      return { name: 'version-status', skipped: true, reason: 'already-status' };
+    }
+
+    this.backupFile(file);
+    data.version = targetVersion;
+    this.writeJson(file, data);
+    this.writeVersionMeta({
+      sourceVersion,
+      baseVersion: base,
+      preNum,
+      status: targetStatus,
+      currentVersion: targetVersion,
+    });
+    this.log.info(
+      `版本状态已切换为「${versionStatusLabel(targetStatus)}」: ${currentVersion} -> ${targetVersion}`
+    );
+    return {
+      name: 'version-status',
+      patched: true,
+      oldVersion: currentVersion,
+      newVersion: targetVersion,
+      status: targetStatus,
+    };
+  }
+
   resolveInterfaceFile() {
     const candidates = [path.join(this.root, 'interface.json'), path.join(this.root, 'assets', 'interface.json')];
     return candidates.find((p) => fs.existsSync(p)) || null;
@@ -1314,15 +1514,20 @@ class Patcher {
     // 只从最新的“尚未被禁用自动更新”的备份中取回 version 字段，保留其它修改。
     const backups = this.listBackups(path.basename(file)).slice().reverse();
     let originalVersion = null;
-    for (const backup of backups) {
-      try {
-        const data = this.readJson(backup.file);
-        if (data.version && !isAutoUpdateDisabled(data)) {
-          originalVersion = data.version;
-          break;
+    const versionMeta = this.readVersionMeta();
+    if (versionMeta && versionMeta.currentVersion === current.version && versionMeta.sourceVersion) {
+      originalVersion = versionMeta.sourceVersion;
+    } else {
+      for (const backup of backups) {
+        try {
+          const data = this.readJson(backup.file);
+          if (data.version && !isAutoUpdateDisabled(data)) {
+            originalVersion = data.version;
+            break;
+          }
+        } catch (_) {
+          // 跳过损坏备份，继续找更早的有效备份
         }
-      } catch (_) {
-        // 跳过损坏备份，继续找更早的有效备份
       }
     }
     if (!originalVersion) {
@@ -1704,10 +1909,20 @@ function parseArgs(argv) {
   let rootArg = null;
   const flags = [];
   let help = false;
-  for (const rawArg of argv) {
-    const arg = String(rawArg);
+  let versionStatus = null;
+  for (let index = 0; index < argv.length; index++) {
+    const arg = String(argv[index]);
     if (arg === '--help' || arg === '-h' || arg === '/?') {
       help = true;
+      continue;
+    }
+    if (arg === '--version-status') {
+      if (index + 1 >= argv.length) throw new Error('--version-status 缺少状态值');
+      versionStatus = normalizeVersionStatus(argv[++index]);
+      continue;
+    }
+    if (arg.startsWith('--version-status=')) {
+      versionStatus = normalizeVersionStatus(arg.slice('--version-status='.length));
       continue;
     }
     if (arg.startsWith('--')) {
@@ -1720,9 +1935,13 @@ function parseArgs(argv) {
     if (rootArg !== null) throw new Error(`只能指定一个 MaaEnd 目录，多余参数: ${arg}`);
     rootArg = arg;
   }
+  if (versionStatus && (flags.includes('auto-update') || flags.includes('all'))) {
+    throw new Error('--version-status 不能与 --auto-update 或 --all 同时使用');
+  }
   return {
     root: rootArg !== null ? path.resolve(rootArg) : DEFAULT_ROOT,
     flags: new Set(flags),
+    versionStatus,
     help,
   };
 }
@@ -1730,11 +1949,12 @@ function parseArgs(argv) {
 function printUsage(logger = log) {
   logger.info(
     [
-      '用法: node maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
+      '用法: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
       '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --unblock-files  --all',
+      '版本状态: --version-status <stable|beta|debug>（正式版/公测版/调试版），不能与 --auto-update 同用',
       '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting',
       '不带功能参数时默认应用 auto-update、teleport、launch-order、legacy-crafting，并清除 Windows 下载来源阻止标记（local-hotkey 需显式指定）。',
-      '仅解除 Windows 文件阻止标记可单独运行: node maaend-patcher.js [MaaEnd安装目录] --unblock-files',
+      '仅解除 Windows 文件阻止标记可单独运行: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] --unblock-files',
     ].join('\n')
   );
 }
@@ -1764,7 +1984,8 @@ function runCli(argv, options = {}) {
   }
 
   const flags = parsed.flags;
-  const applyRequested = [...flags].some((f) => APPLY_FEATURE_FLAGS.includes(f));
+  const applyRequested =
+    Boolean(parsed.versionStatus) || [...flags].some((f) => APPLY_FEATURE_FLAGS.includes(f));
   const revertRequested = [...flags].some((f) => REVERT_FEATURE_FLAGS.includes(f));
   const wantAll = flags.has('all');
   const applyByFlag = {
@@ -1783,6 +2004,7 @@ function runCli(argv, options = {}) {
     applyByFlag['legacy-crafting'] = true;
     applyByFlag['unblock-files'] = true;
   }
+  if (parsed.versionStatus) applyByFlag['auto-update'] = false;
   const revertByFlag = {
     'revert-auto-update': 'auto-update',
     'revert-teleport': 'teleport',
@@ -1846,7 +2068,21 @@ function runCli(argv, options = {}) {
   const apply = (fallback, fn) => applyResults.push(safeInvoke(fn, fallback, logger));
   if (applyByFlag['unblock-files']) {
     apply('unblock-files', () => {
-      const stats = unblockZoneIdentifiers(root, { logger });
+      // 同时清理补丁工具自身目录（含内置 runtime、GUI 内部文件、使用说明等），
+      // 避免工具位于独立目录时，其自身文件仍被 Windows 标记为来自网络。
+      const targets = [path.resolve(root)];
+      const toolRoot = path.resolve(options.toolRoot || __dirname);
+      if (!targets.some((dir) => dir.toLowerCase() === toolRoot.toLowerCase())) {
+        targets.push(toolRoot);
+      }
+      const stats = { checked: 0, removed: 0, failed: 0, failures: [] };
+      for (const dir of targets) {
+        const part = unblockZoneIdentifiers(dir, { logger });
+        stats.checked += part.checked;
+        stats.removed += part.removed;
+        stats.failed += part.failed;
+        stats.failures.push(...part.failures);
+      }
       if (stats.failed > 0) {
         logger.warn(
           `有 ${stats.failed} 个文件的 Windows 下载来源阻止标记无法清除，例如：${
@@ -1868,7 +2104,11 @@ function runCli(argv, options = {}) {
       };
     });
   }
-  if (applyByFlag['auto-update']) apply('interface', () => patcher.patchInterface());
+  if (parsed.versionStatus) {
+    apply('version-status', () => patcher.switchVersionStatus(parsed.versionStatus));
+  } else if (applyByFlag['auto-update']) {
+    apply('interface', () => patcher.patchInterface());
+  }
   if (applyByFlag.teleport) {
     apply('itemtransfer', () => patcher.patchItemTransfer());
     apply('nodes', () => patcher.patchNodes());
@@ -1922,6 +2162,8 @@ module.exports = {
   unblockZoneIdentifiers,
   isAutoUpdateDisabled,
   getPreReleaseNumber,
+  getVersionStatus,
+  normalizeVersionStatus,
   // 制作相关生成器
   buildLegacyCraftingNodes,
   buildLegacyBatchNodes,

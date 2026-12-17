@@ -2,18 +2,26 @@
 setlocal
 cd /d "%~dp0.."
 
+set "NODE_EXE=%~dp0..\runtime\node.exe"
+if exist "%NODE_EXE%" goto run
+set "NODE_EXE="
 where node >nul 2>nul
-if errorlevel 1 (
-  echo [ERROR] Node.js 18+ not found. Please install: https://nodejs.org/
-  exit /b 1
-)
+if errorlevel 1 goto no_node
+set "NODE_EXE=node"
+goto run
 
+:no_node
+echo [ERROR] Bundled Node.js runtime not found: runtime\node.exe
+echo Please re-extract the complete release package.
+exit /b 1
+
+:run
 echo === Running patcher tests ===
-node "tests\patcher.test.js"
+"%NODE_EXE%" "tests\patcher.test.js"
 if errorlevel 1 exit /b 1
 
 echo === Running update-check tests ===
-node "tests\update-check.test.js"
+"%NODE_EXE%" "tests\update-check.test.js"
 if errorlevel 1 exit /b 1
 
 echo [OK] All tests passed.

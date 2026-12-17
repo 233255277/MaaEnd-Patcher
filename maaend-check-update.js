@@ -12,7 +12,7 @@
  *   - 如果 GitHub 不可用，会回退到 MirrorChyan API（该 API 需要 CDK 才能拿到下载链接）。
  *
  * 用法：
- *   node maaend-check-update.js [MaaEnd安装目录] [stable|beta]
+ *   runtime\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta]
  * 不传目录时使用脚本所在目录；频道不传时根据原始版本自动选择。
  */
 'use strict';
@@ -131,6 +131,50 @@ function compareNumericStrings(a, b) {
 function getOriginalVersion(root = ROOT) {
   const baseDir = path.resolve(root);
   const backupDir = path.join(baseDir, 'cache', 'maaend-patcher-backup');
+  const versionMetaFile = path.join(baseDir, 'cache', 'maaend-patcher-version.json');
+
+  // 读取当前 interface.json 版本，供版本状态切换记录校验使用。
+  let currentInterfaceVersion = '';
+  for (const intfFile of [
+    path.join(baseDir, 'interface.json'),
+    path.join(baseDir, 'assets', 'interface.json'),
+  ]) {
+    try {
+      const version = getVersionFromData(readJson(intfFile));
+      if (version) {
+        currentInterfaceVersion = version;
+        break;
+      }
+    } catch (_) {
+      // 尝试下一个候选路径
+    }
+  }
+
+  // 版本状态切换（正式版/公测版/调试版）会记录来源版本；
+  // 调试版（-custom）下用它还原原始版本，其它状态直接以当前版本为准。
+  try {
+    const meta = readJson(versionMetaFile);
+    if (
+      meta &&
+      (meta.currentVersion === currentInterfaceVersion ||
+        meta.sourceVersion === currentInterfaceVersion)
+    ) {
+      const normalized = currentInterfaceVersion.replace(/^v/i, '');
+      const match = /^\d+\.\d+\.\d+-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)$/.exec(normalized);
+      const isPreview =
+        normalized === 'DEBUG_VERSION' ||
+        (match &&
+          !match[1]
+            .split('.')
+            .some((tag) => tag.toLowerCase() === 'beta' || tag.toLowerCase() === 'rc'));
+      if (!isPreview) return currentInterfaceVersion;
+      if (typeof meta.sourceVersion === 'string' && meta.sourceVersion.trim()) {
+        return meta.sourceVersion.trim();
+      }
+    }
+  } catch (_) {
+    // 没有记录或记录损坏时继续走备份扫描
+  }
 
   let files = [];
   try {
@@ -479,7 +523,7 @@ function parseArgs(argv = process.argv.slice(2), defaultRoot = ROOT) {
 
   if (positionals.length > 2) {
     throw new Error(
-      '参数过多：用法为 node maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|github|official|mirror] [--cdk <CDK>]'
+      '参数过多：用法为 runtime\\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|github|official|mirror] [--cdk <CDK>]'
     );
   }
   const rootArg = positionals[0];

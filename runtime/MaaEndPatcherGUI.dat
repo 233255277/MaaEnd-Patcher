@@ -1,10 +1,19 @@
 ﻿# MaaEnd 补丁管理 GUI
-# 依赖：Windows PowerShell 5.1+，Node.js（仅应用补丁时需要）
+# 依赖：Windows PowerShell 5.1+；Node.js 运行时随发布包附带（runtime\node.exe）
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# 默认 MaaEnd 目录：脚本所在目录
-$script:DefaultRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+# 默认 MaaEnd 目录：优先使用启动器传入的目录，否则取脚本所在目录（兼容 runtime 目录布局）
+if (-not [string]::IsNullOrWhiteSpace($env:MAAEND_PATCHER_HOME) -and (Test-Path -LiteralPath $env:MAAEND_PATCHER_HOME -PathType Container)) {
+    $script:DefaultRoot = $env:MAAEND_PATCHER_HOME.TrimEnd('\', '/')
+} else {
+    $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    if ($scriptDir -and ((Split-Path -Leaf $scriptDir) -ieq 'runtime')) {
+        $script:DefaultRoot = Split-Path -Parent $scriptDir
+    } else {
+        $script:DefaultRoot = $scriptDir
+    }
+}
 $script:PatcherName = 'maaend-patcher.js'
 
 # 备份文件 -> 目标相对路径（用于还原）
@@ -42,7 +51,7 @@ function Get-NetworkMeteredStatus {
         [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType = WindowsRuntime] | Out-Null
         $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
         if (-not $profile) {
-            return @{ Available = $false; Metered = $false; Detail = '未连接' }
+            return @{ Available = $false; Metered = $false; Detail = '未检测到使用' }
         }
 
         $cost = $profile.GetConnectionCost()
@@ -83,6 +92,45 @@ function Test-FilePath {
     } catch {
         return $false
     }
+}
+
+function Resolve-NodePath {
+    param([string]$Root)
+    # 优先使用随包附带的 Node.js 运行时，用户无需安装 Node.js。
+    $bundledRelatives = @('runtime\node.exe', 'node.exe', 'node\node.exe')
+    $dirs = @($script:DefaultRoot)
+    if (-not [string]::IsNullOrWhiteSpace($Root)) {
+        $normalizedRoot = $Root.TrimEnd('\', '/')
+        $normalizedDefault = ([string]$script:DefaultRoot).TrimEnd('\', '/')
+        if (-not [string]::Equals($normalizedRoot, $normalizedDefault, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $dirs += $Root
+        }
+    }
+    foreach ($dir in $dirs) {
+        foreach ($relative in $bundledRelatives) {
+            $candidate = Join-Path $dir $relative
+            if (Test-FilePath $candidate) { return $candidate }
+        }
+    }
+    # 兼容源码/开发环境：没有内置运行时再回退到系统 PATH 中的 Node.js。
+    $command = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    return $null
+}
+
+function Get-VersionStatusLabel {
+    param([string]$Version)
+    $raw = [string]$Version
+    if (-not $raw) { return '正式版' }
+    if ($raw -eq 'DEBUG_VERSION') { return '调试版' }
+    $m = [regex]::Match(($raw -replace '^[vV]', ''), '^\d+\.\d+\.\d+(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?')
+    if (-not $m.Success) { return '正式版' }
+    $pre = $m.Groups[1].Value
+    if (-not $pre) { return '正式版' }
+    foreach ($part in ($pre -split '\.')) {
+        if ($part -ieq 'beta' -or $part -ieq 'rc') { return '公测版' }
+    }
+    return '调试版'
 }
 
 function Find-InterfacePath {
@@ -193,7 +241,27 @@ function Get-PatchStatus {
     $cfg = if ($cfgFile) { Get-JsonFile $cfgFile } else { $null }
     if ($cfg -and $cfg.settings -and $cfg.settings.hotkeys) {
         if ($cfg.settings.hotkeys.globalEnabled -eq $false) {
-            $status.LocalHotkey = '仅前台'
+            # 区分“MaaEnd 原生仅前台”和“本工具曾经应用过快捷键补丁”：
+            # 只有存在原始 globalEnabled 不为 false 的备份时，才视为本工具应用过。
+            $hotkeyPatched = $false
+            $backupDir = Join-Path $Root 'cache\maaend-patcher-backup'
+            if (Test-DirectoryPath $backupDir) {
+                $cfgBaseName = [regex]::Escape((Split-Path -Leaf $cfgFile))
+                $backupPattern = '^\d+-' + $cfgBaseName + '$'
+                foreach ($backupFile in @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $backupPattern })) {
+                    $backupCfg = Get-JsonFile $backupFile.FullName
+                    if (-not $backupCfg) { continue }
+                    if (-not $backupCfg.settings -or -not $backupCfg.settings.hotkeys -or $backupCfg.settings.hotkeys.globalEnabled -ne $false) {
+                        $hotkeyPatched = $true
+                        break
+                    }
+                }
+            }
+            if ($hotkeyPatched) {
+                $status.LocalHotkey = '仅前台（已应用）'
+            } else {
+                $status.LocalHotkey = '仅前台（原生默认）'
+            }
         } elseif ($cfg.settings.hotkeys.globalEnabled -eq $true) {
             $status.LocalHotkey = '全局'
         }
@@ -220,7 +288,9 @@ function Get-PatchStatus {
         }
     }
 
-    $status.Patched = ($status.AutoUpdate -like '已禁用*') -and ($status.AutoTeleport -like '已恢复*') -and ($status.NodesReady -eq '已就绪')
+    # 版本状态现在可自由选择正式版/公测版/调试版，不再要求必须禁用自动更新；
+    # 只要版本可识别且传送补丁与节点已就绪，即视为核心补丁已应用。
+    $status.Patched = ($status.AutoUpdate -ne '未知') -and ($status.AutoTeleport -like '已恢复*') -and ($status.NodesReady -eq '已就绪')
     return $status
 }
 
@@ -258,12 +328,12 @@ function Update-StatusDisplay {
         $lblSummary.Text = '补丁状态：已是最新'
         $lblSummary.ForeColor = [System.Drawing.Color]::ForestGreen
     } else {
-        $lblSummary.Text = '补丁状态：需要应用'
+        $lblSummary.Text = '补丁状态：尚未应用'
         $lblSummary.ForeColor = [System.Drawing.Color]::Firebrick
     }
-    $chkAutoUpdate.Checked = ($s.AutoUpdate -like '已禁用*')
+    $cmbVersionStatus.SelectedItem = Get-VersionStatusLabel -Version $s.Version
     $chkTeleport.Checked = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
-    $chkLocalHotkey.Checked = ($s.LocalHotkey -eq '仅前台')
+    $chkLocalHotkey.Checked = ($s.LocalHotkey -eq '仅前台（已应用）')
     $chkLaunchOrder.Checked = ($s.LaunchTasks -eq '已启用')
     $chkLegacyCrafting.Checked = ($s.LegacyCrafting -eq '已启用')
 
@@ -315,10 +385,15 @@ function Invoke-Patcher {
         Write-Log "错误：$Root 不是有效的 MaaEnd 目录（未找到 interface.json）"
         return $false
     }
-    $node = (Get-Command node.exe -ErrorAction SilentlyContinue)
-    if (-not $node) {
-        Write-Log '错误：未找到 Node.js，请先安装 https://nodejs.org/'
-        [System.Windows.Forms.MessageBox]::Show('未找到 Node.js，请先安装。', 'MaaEnd 补丁工具', 'OK', 'Error') | Out-Null
+    $nodePath = Resolve-NodePath -Root $Root
+    if (-not $nodePath) {
+        Write-Log '错误：找不到内置 Node.js 运行时（runtime\node.exe），请重新解压完整发布包。'
+        [System.Windows.Forms.MessageBox]::Show(
+            "找不到内置 Node.js 运行时（runtime\node.exe）。`n请重新解压完整的发布包后再试。",
+            'MaaEnd 补丁工具',
+            'OK',
+            'Error'
+        ) | Out-Null
         return $false
     }
 
@@ -342,7 +417,7 @@ function Invoke-Patcher {
     try {
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         # 把 stderr 的 NativeCommandError 转回纯文本，避免结果框显示 PowerShell 调用栈。
-        $output = & $node.Source @argList 2>&1 | ForEach-Object {
+        $output = & $nodePath @argList 2>&1 | ForEach-Object {
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_.ToString() }
         } | Out-String
     } finally {
@@ -365,12 +440,12 @@ function Sync-PatchState {
     }
     $actions = @()
 
-    $autoUpdateEnabled = $s.AutoUpdate -like '已禁用*'
-    if ($chkAutoUpdate.Checked -and -not $autoUpdateEnabled) {
-        $actions += '--auto-update'
-    } elseif (-not $chkAutoUpdate.Checked -and $autoUpdateEnabled) {
-        $actions += '--revert-auto-update'
+    $statusArg = switch ([string]$cmbVersionStatus.SelectedItem) {
+        '公测版' { 'beta' }
+        '调试版' { 'debug' }
+        default  { 'stable' }
     }
+    $actions += "--version-status=$statusArg"
 
     $teleportEnabled = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
     if ($chkTeleport.Checked -and -not $teleportEnabled) {
@@ -379,10 +454,15 @@ function Sync-PatchState {
         $actions += '--revert-teleport'
     }
 
-    $localHotkeyEnabled = ($s.LocalHotkey -eq '仅前台')
-    if ($chkLocalHotkey.Checked -and -not $localHotkeyEnabled) {
-        $actions += '--local-hotkey'
-    } elseif (-not $chkLocalHotkey.Checked -and $localHotkeyEnabled) {
+    $localHotkeyPatched = ($s.LocalHotkey -eq '仅前台（已应用）')
+    $localHotkeyNative = ($s.LocalHotkey -eq '仅前台（原生默认）')
+    if ($chkLocalHotkey.Checked -and -not $localHotkeyPatched) {
+        if ($localHotkeyNative) {
+            Write-Log '快捷键已是仅前台（MaaEnd 原生默认），无需应用补丁。'
+        } else {
+            $actions += '--local-hotkey'
+        }
+    } elseif (-not $chkLocalHotkey.Checked -and $localHotkeyPatched) {
         $actions += '--revert-local-hotkey'
     }
 
@@ -461,10 +541,15 @@ function Invoke-CheckUpdate {
         }
     }
 
-    $node = (Get-Command node.exe -ErrorAction SilentlyContinue)
-    if (-not $node) {
-        Write-Log '错误：未找到 Node.js，请先安装 https://nodejs.org/'
-        [System.Windows.Forms.MessageBox]::Show('未找到 Node.js，请先安装。', 'MaaEnd 补丁工具', 'OK', 'Error') | Out-Null
+    $nodePath = Resolve-NodePath -Root $Root
+    if (-not $nodePath) {
+        Write-Log '错误：找不到内置 Node.js 运行时（runtime\node.exe），请重新解压完整发布包。'
+        [System.Windows.Forms.MessageBox]::Show(
+            "找不到内置 Node.js 运行时（runtime\node.exe）。`n请重新解压完整的发布包后再试。",
+            'MaaEnd 补丁工具',
+            'OK',
+            'Error'
+        ) | Out-Null
         return
     }
 
@@ -502,7 +587,7 @@ function Invoke-CheckUpdate {
         # CDK 只通过子进程环境变量传递，不出现在命令行参数和日志中。
         [Environment]::SetEnvironmentVariable('MIRRORCHYAN_CDK', $cdkText, 'Process')
         # 把 stderr 的 NativeCommandError 转回纯文本，避免结果框显示 PowerShell 调用栈。
-        $output = & $node.Source @argList 2>&1 | ForEach-Object {
+        $output = & $nodePath @argList 2>&1 | ForEach-Object {
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_.ToString() }
         } | Out-String
         $checkExitCode = $LASTEXITCODE
@@ -639,9 +724,15 @@ function Invoke-AutoBlockCheck {
     $net = Get-NetworkMeteredStatus
     if (-not $net.Available) { return }
 
-    $scriptPath = Join-Path $script:DefaultRoot 'MaaEndCacheBlock.ps1'
+    $scriptPath = Join-Path $script:DefaultRoot 'runtime\MaaEndCacheBlock.ps1'
     if (-not (Test-FilePath $scriptPath)) {
-        $scriptPath = Join-Path $root 'MaaEndCacheBlock.ps1'
+        $scriptPath = Join-Path $script:DefaultRoot 'MaaEndCacheBlock.ps1'
+    }
+    if (-not (Test-FilePath $scriptPath)) {
+        $scriptPath = Join-Path $root 'runtime\MaaEndCacheBlock.ps1'
+        if (-not (Test-FilePath $scriptPath)) {
+            $scriptPath = Join-Path $root 'MaaEndCacheBlock.ps1'
+        }
     }
     if (-not (Test-FilePath $scriptPath)) { return }
 
@@ -706,12 +797,12 @@ function Start-MaaEndApp {
         return
     }
 
-    # 计费网络提醒：如果用户未勾选“禁用自动更新”，MaaEnd 启动后可能自动下载更新
-    if (-not $chkAutoUpdate.Checked) {
+    # 计费网络提醒：只有“调试版”状态会禁用自动更新，其它状态可能自动下载更新
+    if ([string]$cmbVersionStatus.SelectedItem -ne '调试版') {
         $net = Get-NetworkMeteredStatus
         if ($net.Metered) {
             $choice = [System.Windows.Forms.MessageBox]::Show(
-                "当前系统「按流量计费的连接」为「$($net.Detail)」。`n自动更新补丁未启用，MaaEnd 启动后可能自动下载更新并消耗流量。`n是否仍然启动？",
+                "当前系统「按流量计费的连接」为「$($net.Detail)」。`n当前版本状态不是「调试版」，MaaEnd 启动后可能自动下载更新并消耗流量。`n是否仍然启动？",
                 '计费网络提醒',
                 'YesNo',
                 'Warning'
@@ -944,11 +1035,22 @@ $lblSummary.AutoSize = $true
 $lblSummary.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
 $grpStatus.Controls.Add($lblSummary)
 
-$chkAutoUpdate = New-Object System.Windows.Forms.CheckBox
-$chkAutoUpdate.Text = '修改版本后缀'
-$chkAutoUpdate.Location = New-Object System.Drawing.Point(330, 48)
-$chkAutoUpdate.AutoSize = $true
-$grpStatus.Controls.Add($chkAutoUpdate)
+$lblVersionStatus = New-Object System.Windows.Forms.Label
+$lblVersionStatus.Text = '版本状态：'
+$lblVersionStatus.Location = New-Object System.Drawing.Point(330, 50)
+$lblVersionStatus.AutoSize = $true
+$grpStatus.Controls.Add($lblVersionStatus)
+
+$cmbVersionStatus = New-Object System.Windows.Forms.ComboBox
+$cmbVersionStatus.DropDownStyle = 'DropDownList'
+$cmbVersionStatus.Items.AddRange(@('正式版', '公测版', '调试版'))
+$cmbVersionStatus.Location = New-Object System.Drawing.Point(404, 46)
+$cmbVersionStatus.Size = New-Object System.Drawing.Size(112, 25)
+$cmbVersionStatus.SelectedItem = '正式版'
+$grpStatus.Controls.Add($cmbVersionStatus)
+
+$toolTipVersionStatus = New-Object System.Windows.Forms.ToolTip
+$toolTipVersionStatus.SetToolTip($cmbVersionStatus, '正式版：vX.Y.Z；公测版：vX.Y.Z-beta.N；调试版：vX.Y.Z-custom.N（MXU 会禁用自动更新）。后续可随时切换回来。')
 
 $chkTeleport = New-Object System.Windows.Forms.CheckBox
 $chkTeleport.Text = '库存转移移除强制传送'
@@ -1183,17 +1285,6 @@ $btnOpen.Add_Click({
 
 $btnRefresh.Add_Click({ Update-StatusDisplay })
 
-$chkAutoUpdate.Add_Click({
-    if ($chkAutoUpdate.Checked) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "修改版本后缀后，MXU 会将当前版本识别为调试版本：`n`n- 禁用自动更新`n- 禁用数据上报（Telemetry）`n`n手动检查更新仍可通过本工具的「检查更新」按钮进行。",
-            '提示',
-            'OK',
-            'Information'
-        ) | Out-Null
-    }
-})
-
 $btnCheckUpdate.Add_Click({
     $root = Get-ValidRootFromUi
     if (-not $root) { return }
@@ -1210,9 +1301,15 @@ $btnBlockDownload.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('该操作需要管理员权限，请以管理员身份运行本工具。', '需要管理员', 'OK', 'Warning') | Out-Null
         return
     }
-    $blockScript = Join-Path $script:DefaultRoot 'MaaEndCacheBlock.ps1'
+    $blockScript = Join-Path $script:DefaultRoot 'runtime\MaaEndCacheBlock.ps1'
     if (-not (Test-FilePath $blockScript)) {
-        $blockScript = Join-Path $root 'MaaEndCacheBlock.ps1'
+        $blockScript = Join-Path $script:DefaultRoot 'MaaEndCacheBlock.ps1'
+    }
+    if (-not (Test-FilePath $blockScript)) {
+        $blockScript = Join-Path $root 'runtime\MaaEndCacheBlock.ps1'
+        if (-not (Test-FilePath $blockScript)) {
+            $blockScript = Join-Path $root 'MaaEndCacheBlock.ps1'
+        }
     }
     if (-not (Test-FilePath $blockScript)) {
         Write-Log '错误：找不到 MaaEndCacheBlock.ps1，无法执行禁止下载更新包操作。'
@@ -1242,9 +1339,15 @@ $btnUnblockDownload.Add_Click({
         [System.Windows.Forms.MessageBox]::Show('该操作需要管理员权限，请以管理员身份运行本工具。', '需要管理员', 'OK', 'Warning') | Out-Null
         return
     }
-    $blockScript = Join-Path $script:DefaultRoot 'MaaEndCacheBlock.ps1'
+    $blockScript = Join-Path $script:DefaultRoot 'runtime\MaaEndCacheBlock.ps1'
     if (-not (Test-FilePath $blockScript)) {
-        $blockScript = Join-Path $root 'MaaEndCacheBlock.ps1'
+        $blockScript = Join-Path $script:DefaultRoot 'MaaEndCacheBlock.ps1'
+    }
+    if (-not (Test-FilePath $blockScript)) {
+        $blockScript = Join-Path $root 'runtime\MaaEndCacheBlock.ps1'
+        if (-not (Test-FilePath $blockScript)) {
+            $blockScript = Join-Path $root 'MaaEndCacheBlock.ps1'
+        }
     }
     if (-not (Test-FilePath $blockScript)) {
         Write-Log '错误：找不到 MaaEndCacheBlock.ps1，无法执行恢复下载更新包操作。'
@@ -1270,11 +1373,11 @@ $btnUnblockDownload.Add_Click({
 $btnUnblockFiles.Add_Click({
     $root = Get-ValidRootFromUi
     if (-not $root) { return }
-    Write-Log '正在检查并解除 Windows 对 MaaEnd 文件的下载来源阻止标记（Mark of the Web）...'
+    Write-Log '正在检查并解除 MaaEnd 与补丁工具自身文件的 Windows 下载来源阻止标记（Mark of the Web）...'
     if (Invoke-Patcher -Root $root -Actions @('--unblock-files')) {
         Write-Log 'Windows 文件阻止标记检查完成（详见上方日志）。'
         [System.Windows.Forms.MessageBox]::Show(
-            '已检查并解除 MaaEnd 目录中的 Windows 下载来源阻止标记（Mark of the Web）。',
+            '已检查并解除 MaaEnd 目录与补丁工具自身文件的 Windows 下载来源阻止标记（Mark of the Web）。',
             '解除文件阻止标记',
             'OK',
             'Information'
@@ -1296,7 +1399,7 @@ if (-not (Test-IsAdministrator)) {
 }
 
 [System.Windows.Forms.MessageBox]::Show(
-    "用户须知：`n`n本补丁的开发初衷，是因为 MaaEnd 开发者精力有限，有些功能没有精力优化。本工具用于帮助优化以下问题：`n`n1. 本工具中所指的「管理员」，指的不是《明日方舟：终末地》中所指的管理员，而是 Windows 系统下的管理员。该工具无需管理员权限也能正常运行，但是阻止下载以及关闭进程功能不可用。`n2. 识别当前网络是否按流量计费：避免在个人热点等计费网络下自动下载全量更新包，浪费流量。`n3. 库存转移移除强制传送，恢复含气液体瓶子的支持：全物品爆仓玩法下，仓库中大量瓶子等物品会遮挡后方物品，导致正常装备/零件也无法被识别；旧版本可通过手动定位仓库位置绕过，新版本强制传送后无法手动定位。`n4. 该补丁未做任何代码混淆，包含 AI 生成代码，您可以使用人工或 AI 审阅代码。`n5. 即使该补丁对游戏本身没有任何影响，您也应当知晓：MaaEnd 本身是违反游戏用户使用协议的工具，使用前请自行评估风险。`n`n使用本补丁所引发的 bug 请勿联系 MaaEnd 的开发者，这是第三方补丁导致的 bug，不要干扰 MaaEnd 开发者。`n使用本补丁遇到 bug 时，请尝试删除 MaaEnd 目录，然后解压文件覆盖安装。`n`n当前补丁基于 MaaEnd v3.6 版本开发，已适配根目录与 assets 子目录两种 interface.json 布局，并新增「解除启动游戏置顶限制」「兼容旧版简易制作/批量制作」功能。`n作者邮箱：3039053739@qq.com",
+    "用户须知：`n`n本补丁的开发初衷，是因为 MaaEnd 开发者精力有限，有些功能没有精力优化。本工具用于帮助优化以下问题：`n`n1. 本工具中所指的「管理员」，指的不是《明日方舟：终末地》中所指的管理员，而是 Windows 系统下的管理员。该工具无需管理员权限也能正常运行，但是阻止下载以及关闭进程功能不可用。`n2. 识别当前网络是否按流量计费：避免在个人热点等计费网络下自动下载全量更新包，浪费流量。`n3. 库存转移移除强制传送：关闭自动传送后，可手动定位仓库中的物品。`n4. 该补丁未做任何代码混淆，包含 AI 生成代码，您可以使用人工或 AI 审阅代码。`n5. 即使该补丁对游戏本身没有任何影响，您也应当知晓：MaaEnd 本身是违反游戏用户使用协议的工具，使用前请自行评估风险。`n`n使用本补丁所引发的 bug 请勿联系 MaaEnd 的开发者，这是第三方补丁导致的 bug，不要干扰 MaaEnd 开发者。`n使用本补丁遇到 bug 时，请尝试删除 MaaEnd 目录，然后解压文件覆盖安装。`n`n当前补丁基于 MaaEnd v3.6 版本开发，已适配根目录与 assets 子目录两种 interface.json 布局，并新增「解除启动游戏置顶限制」「兼容旧版简易制作/批量制作」功能。`n作者邮箱：3039053739@qq.com",
     '用户须知',
     'OK',
     'Information'

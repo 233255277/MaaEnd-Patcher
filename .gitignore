@@ -1,0 +1,5 @@
+# 发布包中附带、但源码仓库不提交的二进制与构建产物
+runtime/node.exe
+MaaEndPatcherGUI.exe
+*.zip
+MaaEndPatcher-*.log

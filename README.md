@@ -4,9 +4,9 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
 
 ## 功能
 
-- **修改版本后缀**：禁用 MaaEnd 自动更新与数据上报（Telemetry），仍可用「检查更新」手动检测新版本
+- **切换版本状态**：可选「正式版」`vX.Y.Z`、「公测版」`vX.Y.Z-beta.N`、「调试版」`vX.Y.Z-custom.N`；调试版会禁用 MaaEnd 自动更新与数据上报（Telemetry），仍可用「检查更新」手动检测新版本，并可随时切回其它状态
 - **库存转移移除强制传送**：恢复 `AutoTeleport` 开关（默认关闭），并补充直接进入背包的流程分支
-- **解除 Windows 不信任（来源阻止标记）**：清除从网络下载的压缩包解压后残留在 MaaEnd 文件上的 `Zone.Identifier`（Mark of the Web）；「应用补丁」「启动 MaaEnd」会自动执行，也可用「解除文件阻止标记」按钮或 `--unblock-files` 单独处理。只删除 NTFS 附加数据流，不修改文件内容，也不关闭 Defender/SmartScreen
+- **解除 Windows 不信任（来源阻止标记）**：清除从网络下载的压缩包解压后残留在 MaaEnd 文件与补丁工具自身文件上的 `Zone.Identifier`（Mark of the Web）；「应用补丁」「启动 MaaEnd」会自动执行，也可用「解除文件阻止标记」按钮单独处理。只删除 NTFS 附加数据流，不修改文件内容，也不关闭 Defender/SmartScreen
 - **解除启动游戏必须置顶的限制（任务链启动）**
   - 保留原有置顶预任务，用于冷启动时在连接控制器前打开游戏/云游戏外壳
   - 额外新增可拖动的普通任务「🚀启动游戏（PC·任务链）」与「🚀启动游戏（网页·任务链）」
@@ -15,28 +15,27 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
   - 保留并继续使用新版 `Crafting`（支持应急食药、精制食药、种植调配、随身装置及硬编码物品清单）
   - 同时恢复旧版通用任务「🧪简易制作（旧版·通用）」与「🔨批量简易制作（旧版·通用）」：直接制作**游戏当前选中**的物品，不切类别、不搜索物品，可用于任意类别与游戏新增物品
   - 旧版任务使用独立的 `MaaEndPatcherLegacyCrafting_*` / `MaaEndPatcherLegacyBatch_*` 节点前缀，不覆盖、不禁用新版流程；批量制作优先使用新版奖励确认锚点，保留旧版 OCR 兜底
-- **快捷键仅 MaaEnd 前台生效**：关闭全局快捷键（需手动勾选，不随默认命令行应用）
+- **快捷键仅 MaaEnd 前台生效**：关闭全局快捷键（需手动勾选，默认不启用；MaaEnd 原生已是仅前台时显示“仅前台（原生默认）”，不会默认勾选或改写配置）
 - **外置更新检查**：支持「自动」（GitHub Releases API → MaaEnd 官网 → MirrorChyan 三级回退）、GitHub、MaaEnd 官网、Mirror酱（MirrorChyan，需用户填写 CDK）四种方式；Mirror酱方式在填写有效 CDK 且发现新版本时会返回带时效的下载链接；CDK 不保存、不写入日志或输出
-- **计费网络检测与自动阻止下载**：显示“按流量计费的连接：是/否”，默认每 60 秒检测一次，周期可自定义
+- **计费网络检测与自动阻止下载**：显示“按流量计费的连接：是/否/未检测到使用”，默认每 60 秒检测一次，周期可自定义
 - **可靠还原**：应用前自动备份；各功能支持独立撤销，撤销一个功能不会破坏其他补丁
 
 ## 文件
 
-- `maaend-patcher.js` — 补丁核心（Node.js，支持 JSONC/源码与发布布局）
-- `maaend-check-update.js` — 外置更新检查
-- `MaaEndPatcherGUI.ps1` — WinForms GUI（PowerShell）
-- `MaaEndPatcherGUI.cmd` / `MaaEndPatcherGUI.vbs` — GUI 启动器
-- `MaaEndCacheBlock.ps1` — 缓存重定向 + ACL 阻止下载
-- `start-patched.cmd` / `patch-only.cmd` — 命令行启动器
-- `tests/` — Node 内置测试框架编写的自动化测试
+- `MaaEndPatcherGUI.exe` — **唯一用户入口**，双击即可打开 GUI（无控制台窗口）
+- `maaend-patcher.js` — 补丁核心（内部使用，支持 JSONC/源码与发布布局）
+- `maaend-check-update.js` — 外置更新检查核心（内部使用）
+- `tests/` — Node 内置测试框架编写的自动化测试（仅随源码仓库分发，发布包不包含）
+- `tools/build-release.ps1` — 开发脚本：重新编译无控制台启动器、运行全部测试并生成不含测试的发布包（不随发布包分发；需先把发布包中的 `runtime\node.exe` 放到 `runtime`）
+- `runtime/` — 随包内置的 Node.js 运行时与 GUI 内部运行文件，无需用户安装或启动
 - `使用说明.txt` — 面向用户的详细说明
 
 ## 使用
 
-1. 下载发布包并解压到 MaaEnd 安装目录（包内文件直接与 `interface.json`、`MaaEnd.exe` 同级；发布包不含 `README.md` / `LICENSE`，不会覆盖 MaaEnd 原有文档；这两个文件仅随本项目源码分发）；
-2. 双击 `MaaEndPatcherGUI.cmd` 打开；
-3. 按需勾选功能（新功能按实际状态显示）：修改版本后缀、库存转移移除强制传送、快捷键仅前台生效、解除启动游戏置顶限制、兼容旧版制作；
-4. 点击「应用补丁」或「启动 MaaEnd」。启动前会自动同步当前勾选状态，并自动清除 MaaEnd 文件的 Windows 下载来源阻止标记；下载控制旁的「解除文件阻止标记」按钮可单独执行该检查；
+1. 下载发布包并解压到 MaaEnd 安装目录（包内文件直接与 `interface.json`、`MaaEnd.exe` 同级；发布包已自带 Node.js，**无需安装 Node.js**；发布包不含根目录 `README.md` / `LICENSE`，不会覆盖 MaaEnd 原有文档；这两个文件仅随本项目源码分发）；
+2. 双击 `MaaEndPatcherGUI.exe` 打开（不弹出 CMD 或 PowerShell 窗口）；
+3. 按需选择功能和版本状态（新功能按实际状态显示）：版本状态（正式版/公测版/调试版）、库存转移移除强制传送、快捷键仅前台生效、解除启动游戏置顶限制、兼容旧版制作；
+4. 点击「应用补丁」或「启动 MaaEnd」。启动前会自动同步当前勾选状态，并自动清除 MaaEnd 文件与补丁工具自身文件的 Windows 下载来源阻止标记；下载控制旁的「解除文件阻止标记」按钮可单独执行该检查；
 5. 需要管理员权限的功能（如阻止下载、结束 MaaEnd 进程）请以管理员身份运行。
 
 ### 启动游戏任务的正确用法
@@ -63,51 +62,17 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
 - 按 Mirror酱官方文档：仅检查版本不会扣减下载次数；获取下载链接时才可能计次，并可能触发 7003「CDK 今日下载次数已达上限」（提示明日再试，不自动重试）
 - CDK 只通过临时环境变量传给本次 Node 检查子进程，不保存到配置、不显示在日志/标准输出中；过期、错误、类型不匹配、今日下载次数达上限、封禁等错误会给出中文提示并脱敏 CDK
 
-## 命令行
-
-```powershell
-node maaend-patcher.js [MaaEnd安装目录] [功能参数...]
-```
-
-- 不传目录时使用脚本所在目录；
-- 不传功能参数时默认应用：`auto-update`、`teleport`、`launch-order`、`legacy-crafting`，并执行 `unblock-files`（`local-hotkey` 必须显式指定或使用 `--all`）。
-
-| 应用 | 撤销 | 说明 |
-| --- | --- | --- |
-| `--auto-update` | `--revert-auto-update` | 修改/恢复版本后缀（只改 `version`，保留其它 import 与配置） |
-| `--teleport` | `--revert-teleport` | 恢复/撤销库存转移开关与背包分支 |
-| `--local-hotkey` | `--revert-local-hotkey` | 关闭/恢复全局快捷键 |
-| `--launch-order` | `--revert-launch-order` | 添加/移除任务链启动任务与辅助脚本 |
-| `--legacy-crafting` | `--revert-legacy-crafting` | 恢复/移除旧版通用简易制作与批量制作 |
-| `--unblock-files` | — | 清除 MaaEnd 目录的 Windows 下载来源阻止标记（Mark of the Web），只删附加数据流不改内容 |
-| `--all` | — | 应用全部功能（含 `local-hotkey`） |
-
-- 未知参数、同时指定多个安装目录、对同一功能同时指定应用与撤销都会直接失败（退出码 1）；对不同功能可以在一次调用中混合应用与撤销（GUI 同步勾选状态时会这样使用）；
-- 支持两种安装形态：发布包（`resource/pipeline/nodes.json` 已合并）与源码/资源分离布局（`assets/interface.json` + 独立 Pipeline 文件）；前者把新节点并入 `nodes.json`，后者写出独立的 `MaaEndPatcher*.json`；
-- 若当前 MaaEnd 已原生包含旧版制作（旧版无选项的 `Crafting` 与 `SimpleProductionBatchStart`），旧版制作补丁会自动跳过，避免重复任务。
-
-### 外置更新检查命令行
-
-```powershell
-node maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|github|official|mirror] [--cdk <CDK>]
-```
-
-- `--source mirror` 必须提供 `--cdk <CDK>`，也可通过环境变量 `MIRRORCHYAN_CDK` 提供（命令行 `--cdk` 优先；显式传入 `--cdk ""` 可覆盖环境变量）；
-- 不传 `--source` 时为 `auto`；`--cdk` 在自动方式中仍会用于 Mirror酱回退；
-- Mirror酱成功时输出仍保持原有 12 个字段：`downloadSource` 为 `mirrorchyan`，`downloadUrl` 为带时效链接，`updateType` 为 `full` 或 `incremental`；
-- 输出、错误信息与日志均不会包含 CDK 明文。
-
 ## 兼容性与已知限制
 
 - 开发与验证基线：MaaEnd `v3.6.0-beta.3`（issue #7944 / #7796 对应版本）；对早期仍含新版 `Crafting` 与启动预任务的版本会按实际节点自动降级适配；
 - MXU / MaaEnd 的预任务机制本身要求“连接控制器前”执行，因此冷启动仍需保留顶部预任务或手动先启动游戏；本补丁解除的是“只有置顶预任务能启动游戏”的能力限制，并支持任务链中的关闭→启动顺序；
 - 旧版批量制作依赖游戏当前 UI 的识别与奖励确认；当前优先走新版奖励锚点，若版本差异导致效果变化，可在任务链中改用新版 `Crafting`；
-- 外部更新检查的行情/下载链接来自第三方公开接口，接口变更、限流或网络不可达时会按既有顺序回退或给出错误提示。
+- 外部更新检查的版本信息/下载链接来自第三方公开接口，接口变更、限流或网络不可达时会按既有顺序回退或给出错误提示。
 
 ## 依赖
 
-- Node.js 18+（用于补丁、更新检查和测试）
-- Windows PowerShell 5.1+（GUI 与缓存阻止脚本）
+- 已内置 Node.js `v24.22.3`（win32-x64，`runtime\node.exe`），无需另行安装
+- Windows PowerShell 5.1+（Windows 10/11 自带，用于 GUI 与缓存阻止脚本）
 
 ## 免责声明
 

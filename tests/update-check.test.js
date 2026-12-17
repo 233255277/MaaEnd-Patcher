@@ -317,6 +317,47 @@ test('getOriginalVersion 在目录缺失、interface.json 损坏或无 version �
   assert.equal(getOriginalVersion(emptyVersion), null);
 });
 
+test('getOriginalVersion 按版本状态记录区分正式版、公测版与调试版', (t) => {
+  const root = makeTempDir(t);
+  writeBackup(root, '1000', { version: 'v3.6.0-beta.3' });
+  const metaPath = path.join(root, 'cache', 'maaend-patcher-version.json');
+  const writeMeta = (status, currentVersion) => {
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({
+        sourceVersion: 'v3.6.0-beta.3',
+        baseVersion: '3.6.0',
+        preNum: 3,
+        status,
+        currentVersion,
+      }),
+      'utf8'
+    );
+  };
+
+  writeInterface(root, { version: 'v3.6.0' });
+  writeMeta('stable', 'v3.6.0');
+  assert.equal(getOriginalVersion(root), 'v3.6.0');
+
+  writeInterface(root, { version: 'v3.6.0-beta.3' });
+  writeMeta('beta', 'v3.6.0-beta.3');
+  assert.equal(getOriginalVersion(root), 'v3.6.0-beta.3');
+
+  writeInterface(root, { version: 'v3.6.0-custom.3' });
+  writeMeta('debug', 'v3.6.0-custom.3');
+  assert.equal(getOriginalVersion(root), 'v3.6.0-beta.3');
+
+  // 状态切换过程可能留下中间正式版备份；撤销后当前版本回到记录里的来源版本时，
+  // 应直接使用当前版本，而不是被更新的中间备份误导。
+  writeBackup(root, '2000', { version: 'v3.6.0' });
+  writeInterface(root, { version: 'v3.6.0-beta.3' });
+  assert.equal(getOriginalVersion(root), 'v3.6.0-beta.3');
+
+  // 当前 interface 版本与记录不一致（例如用户手动改了版本）时忽略记录
+  writeInterface(root, { version: 'v9.9.9' });
+  assert.equal(getOriginalVersion(root), 'v3.6.0');
+});
+
 test('findWindowsAsset 优先 zip，并过滤非 Windows 或非 x64 资产', () => {
   const macZip = { name: 'MaaEnd-darwin-x64-v3.0.0.zip' };
   const linuxZip = { name: 'MaaEnd-linux-x64-v3.0.0.zip' };
