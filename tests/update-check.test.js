@@ -133,7 +133,8 @@ function createFetchStub(t, scenario) {
       result = spawnSync(process.execPath, nodeArgs, {
         cwd: projectRoot,
         stdio: ['ignore', stdoutFd, stderrFd],
-        timeout: 15000,
+        // 给首次启动内置 Node.js 的机器留足余量，避免杀毒/磁盘抖动造成偶发超时。
+        timeout: 30000,
         windowsHide: true,
       });
     } finally {
@@ -512,6 +513,60 @@ test('CLI 未传频道时根据去除 custom 后的预发布版本自动选择 b
   });
   assert.deepEqual(Object.keys(info), expectedOutputKeys);
   assert.deepEqual(stub.calls(), [GITHUB_API]);
+});
+
+test('CLI 公测频道在正式版已发布时选择更新的正式版，不再推荐旧 beta', (t) => {
+  const root = makeTempDir(t);
+  writeInterface(root, { version: 'v3.6.0-beta.5' });
+  const releases = [
+    {
+      tag_name: 'v3.6.0-beta.5',
+      prerelease: true,
+      body: '旧的公测版',
+      assets: [
+        {
+          name: 'MaaEnd-win-x86_64-v3.6.0-beta.5.zip',
+          browser_download_url: 'https://example.invalid/beta5.zip',
+          size: 100,
+        },
+      ],
+    },
+    {
+      tag_name: 'v3.6.0',
+      prerelease: false,
+      body: '正式版发布说明',
+      assets: [
+        {
+          name: 'MaaEnd-win-x86_64-v3.6.0.zip',
+          browser_download_url: 'https://example.invalid/stable360.zip',
+          size: 200,
+        },
+      ],
+    },
+    {
+      tag_name: 'v3.5.1',
+      prerelease: false,
+      body: '旧正式版',
+      assets: [
+        {
+          name: 'MaaEnd-win-x86_64-v3.5.1.zip',
+          browser_download_url: 'https://example.invalid/stable351.zip',
+          size: 50,
+        },
+      ],
+    },
+  ];
+  const stub = createFetchStub(t, { github: { status: 200, body: releases } });
+  const result = stub.runCli([root, 'beta']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  const info = JSON.parse(result.stdout);
+  assert.equal(info.channel, 'beta');
+  assert.equal(info.latest, 'v3.6.0');
+  assert.equal(info.hasUpdate, true);
+  assert.equal(info.releaseNote, '正式版发布说明');
+  assert.equal(info.downloadUrl, 'https://example.invalid/stable360.zip');
+  assert.match(info.note, /^$/);
 });
 
 test('CLI 在 interface.json 缺失但存在有效备份时仍能完成检查', (t) => {

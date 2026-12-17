@@ -334,11 +334,24 @@ async function checkWithGitHub(current, channel) {
     throw new Error('GitHub 上没有可用 release');
   }
 
+  const pickNewest = (list) =>
+    list.reduce((best, item) => {
+      if (!best) return item;
+      return compareVersions(item.tag_name, best.tag_name) > 0 ? item : best;
+    }, null);
+  const validReleases = releases.filter(
+    (r) => r && !r.draft && typeof r.tag_name === 'string' && SEMVER_RE.test(r.tag_name)
+  );
   let release = null;
   if (channel === 'beta') {
-    release = releases.find((r) => r.prerelease === true) || releases[0];
+    // 公测频道取“最新发布”，包括正式版（与 MirrorChyan 的 beta 频道一致）：
+    // 正式版发布后，不应继续把更旧的 beta 当成最新版。
+    release = pickNewest(validReleases) || releases.find((r) => r.prerelease === true) || releases[0];
   } else {
-    release = releases.find((r) => r.prerelease === false) || releases[0];
+    release =
+      pickNewest(validReleases.filter((r) => r.prerelease !== true)) ||
+      releases.find((r) => r.prerelease === false) ||
+      releases[0];
   }
 
   const latest = String(release.tag_name || '');

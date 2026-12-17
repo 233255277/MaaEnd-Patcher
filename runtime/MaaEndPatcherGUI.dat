@@ -397,9 +397,10 @@ function Invoke-Patcher {
         return $false
     }
 
-    $patcher = Join-Path $Root $script:PatcherName
+    # 优先使用补丁工具自身附带的核心脚本，避免目标目录残留的旧版脚本覆盖新行为。
+    $patcher = Join-Path $script:DefaultRoot $script:PatcherName
     if (-not (Test-Path -LiteralPath $patcher)) {
-        $patcher = Join-Path $script:DefaultRoot $script:PatcherName
+        $patcher = Join-Path $Root $script:PatcherName
     }
     if (-not (Test-Path -LiteralPath $patcher)) {
         Write-Log "错误：找不到 $script:PatcherName"
@@ -553,9 +554,10 @@ function Invoke-CheckUpdate {
         return
     }
 
-    $script = Join-Path $Root 'maaend-check-update.js'
+    # 优先使用补丁工具自身附带的最新版检查脚本。
+    $script = Join-Path $script:DefaultRoot 'maaend-check-update.js'
     if (-not (Test-Path -LiteralPath $script)) {
-        $script = Join-Path $script:DefaultRoot 'maaend-check-update.js'
+        $script = Join-Path $Root 'maaend-check-update.js'
     }
     if (-not (Test-Path -LiteralPath $script)) {
         Write-Log '错误：找不到 maaend-check-update.js'
