@@ -409,10 +409,12 @@ test('--connect-delay 参数范围、撤销标志和 --revert-connect-delay 行�
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
   writeJson(configFile, { settings: { preActionConnectDelaySec: 12, theme: 'light' } });
+  // 没有本工具备份时不能证明该值由本工具写入，应跳过且保留用户原值。
   assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
-  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, undefined);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 12);
   assert.equal(readJson(configFile).settings.theme, 'light');
   assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 12);
 
   assert.equal(runCli([root, '--connect-delay=-1'], { logger: makeLogger() }), 1);
   assert.equal(runCli([root, '--connect-delay=61'], { logger: makeLogger() }), 1);
@@ -422,12 +424,144 @@ test('--connect-delay 参数范围、撤销标志和 --revert-connect-delay 行�
     runCli([root, '--connect-delay=10', '--revert-connect-delay'], { logger: makeLogger() }),
     1
   );
-  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, undefined);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 12);
+
+  // 原始配置没有该字段时，设置后再撤销应删除覆盖值。
+  const root2 = createReleaseFixture();
+  t.after(() => fs.rmSync(root2, { recursive: true, force: true }));
+  const configFile2 = path.join(root2, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile2, { settings: { theme: 'light' } });
+  assert.equal(runCli([root2, '--connect-delay=10'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile2).settings.preActionConnectDelaySec, 10);
+  assert.equal(runCli([root2, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile2).settings.preActionConnectDelaySec, undefined);
 
   // 缺少 MXU 配置文件时跳过而非失败
   const noConfigRoot = createReleaseFixture();
   t.after(() => fs.rmSync(noConfigRoot, { recursive: true, force: true }));
   assert.equal(runCli([noConfigRoot, '--connect-delay=10'], { logger: makeLogger() }), 0);
+});
+
+test('--restore-all 一键撤销全部补丁并清理生成文件，保留原始 MXU 配置', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile, {
+    settings: {
+      theme: 'dark',
+      hotkeys: { globalEnabled: true, screenshot: 'F8' },
+      preActionConnectDelaySec: 12,
+    },
+    instances: [{ id: 'instance-1', name: '日常' }],
+  });
+  const ziplineFile = path.join(root, 'tasks', 'setting', 'Zipline.json');
+  writeJson(ziplineFile, {
+    option: {
+      ZiplineRouting: {
+        type: 'select',
+        cases: [
+          { name: 'Auto', label: '$option.ZiplineRouting.cases.Auto.label' },
+          { name: 'Never', label: '$option.ZiplineRouting.cases.Never.label' },
+        ],
+        default_case: 'Auto',
+      },
+    },
+    global_option: ['ZiplineRouting'],
+  });
+
+  assert.equal(runCli([root, '--all', '--connect-delay=10'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-custom.3');
+  assert.equal(readJson(configFile).settings.hotkeys.globalEnabled, false);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 10);
+  assert.ok(readJson(ziplineFile).option.ZiplineRouting.cases.some((item) => item.name === 'Always'));
+  assert.ok(fs.existsSync(path.join(root, 'tasks', LAUNCH_TASK_FILE)));
+  assert.ok(fs.existsSync(path.join(root, 'tasks', LEGACY_TASK_FILE)));
+
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  const intf = readJson(path.join(root, 'interface.json'));
+  assert.equal(intf.version, 'v3.6.0-beta.3');
+  assert.ok(!(intf.import || []).some((item) => item.includes('MaaEndPatcher')));
+  assert.equal(fs.existsSync(path.join(root, 'tasks', LAUNCH_TASK_FILE)), false);
+  assert.equal(fs.existsSync(path.join(root, 'tasks', LEGACY_TASK_FILE)), false);
+  assert.equal(fs.existsSync(path.join(root, 'resource', LAUNCH_HELPER_FILE)), false);
+  assert.equal(fs.existsSync(path.join(root, 'cache', 'maaend-patcher-version.json')), false);
+
+  const nodes = readJson(path.join(root, 'resource', 'pipeline', 'nodes.json'));
+  assert.deepEqual(nodes.ItemTransfer.next, ['ItemTransferStart', 'ItemTransferAfterStart']);
+  assert.ok(!Object.keys(nodes).some((key) => key.startsWith('MaaEndPatcher')));
+  const item = readJson(path.join(root, 'tasks', 'ItemTransfer.json'));
+  assert.equal(item.option.AutoTeleport, undefined);
+  assert.deepEqual(item.task[0].option, ['WhatToTransfer']);
+
+  const config = readJson(configFile);
+  assert.equal(config.settings.theme, 'dark');
+  assert.equal(config.settings.hotkeys.globalEnabled, true);
+  assert.equal(config.settings.hotkeys.screenshot, 'F8');
+  assert.equal(config.settings.preActionConnectDelaySec, 12, '应恢复连接前等待的原始值');
+  assert.deepEqual(config.instances, [{ id: 'instance-1', name: '日常' }]);
+  assert.deepEqual(
+    readJson(ziplineFile).option.ZiplineRouting.cases.map((item) => item.name),
+    ['Auto', 'Never']
+  );
+  assert.ok(
+    fs.readdirSync(path.join(root, 'cache', 'maaend-patcher-backup')).some((name) => /^\d+-nodes\.json$/.test(name)),
+    '备份应保留'
+  );
+
+  // 再点一次“一键还原”应为无操作且仍然成功
+  const before = fs.readFileSync(path.join(root, 'interface.json'), 'utf8');
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  assert.equal(fs.readFileSync(path.join(root, 'interface.json'), 'utf8'), before);
+});
+
+test('--restore-all 恢复状态切换前的版本，但不会回滚 MaaEnd 官网更新', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0');
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+  assert.equal(fs.existsSync(path.join(root, 'cache', 'maaend-patcher-version.json')), false);
+
+  const updatedRoot = createReleaseFixture();
+  t.after(() => fs.rmSync(updatedRoot, { recursive: true, force: true }));
+  assert.equal(runCli([updatedRoot, '--version-status=stable'], { logger: makeLogger() }), 0);
+  const intfFile = path.join(updatedRoot, 'interface.json');
+  const intf = readJson(intfFile);
+  intf.version = 'v3.7.0';
+  writeJson(intfFile, intf);
+  assert.equal(runCli([updatedRoot, '--restore-all'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(intfFile).version, 'v3.7.0', '官方更新后的版本不能被旧记录回滚');
+  assert.equal(fs.existsSync(path.join(updatedRoot, 'cache', 'maaend-patcher-version.json')), false);
+});
+
+test('--revert-connect-delay 恢复原始配置值，而不是一律删除', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile, { settings: { preActionConnectDelaySec: 12, theme: 'dark' } });
+  assert.equal(runCli([root, '--connect-delay=10'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 10);
+  assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 12);
+  assert.equal(readJson(configFile).settings.theme, 'dark');
+  assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 12);
+
+  assert.equal(runCli([root, '--connect-delay=5'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, undefined);
+  assert.equal(runCli([root, '--revert-connect-delay'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 12);
+});
+
+test('--restore-all 拒绝与其它参数混用', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const before = fs.readFileSync(path.join(root, 'interface.json'), 'utf8');
+  assert.equal(runCli([root, '--restore-all', '--teleport'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--restore-all', '--version-status=stable'], { logger: makeLogger() }), 1);
+  assert.equal(runCli([root, '--restore-all', '--connect-delay=10'], { logger: makeLogger() }), 1);
+  assert.equal(fs.readFileSync(path.join(root, 'interface.json'), 'utf8'), before);
 });
 
 test('旧版制作节点使用独立前缀，不与新版 Crafting 节点冲突', () => {

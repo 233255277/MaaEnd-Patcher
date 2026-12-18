@@ -63,6 +63,7 @@ const APPLY_FEATURE_FLAGS = [
   'launch-order',
   'legacy-crafting',
   'zipline-always',
+  'restore-all',
   'unblock-files',
   'all',
 ];
@@ -1776,13 +1777,43 @@ class Patcher {
     if (!data || typeof data !== 'object' || !data.settings || typeof data.settings !== 'object') {
       return { name: 'connect-delay-revert', skipped: true, reason: 'bad-structure' };
     }
-    if (!Object.prototype.hasOwnProperty.call(data.settings, 'preActionConnectDelaySec')) {
-      this.log.info('MXU 连接前等待已是默认值，无需恢复');
-      return { name: 'connect-delay-revert', skipped: true, reason: 'already-default' };
+
+    // 还原该字段时优先恢复最早一份配置备份中的原始值；没有备份才退回“删除覆盖值”。
+    let originalFound = false;
+    let originalHasField = false;
+    let originalValue;
+    for (const backupEntry of this.listBackups(path.basename(file))) {
+      try {
+        const backupData = this.readJson(backupEntry.file);
+        if (backupData && typeof backupData === 'object' && backupData.settings && typeof backupData.settings === 'object') {
+          originalFound = true;
+          if (Object.prototype.hasOwnProperty.call(backupData.settings, 'preActionConnectDelaySec')) {
+            const candidate = backupData.settings.preActionConnectDelaySec;
+            if (Number.isInteger(candidate) && candidate >= 0 && candidate <= 60) {
+              originalHasField = true;
+              originalValue = candidate;
+            }
+          }
+          break;
+        }
+      } catch (_) {
+        // 跳过损坏备份，继续寻找最早的有效配置
+      }
+    }
+    if (!originalFound) {
+      this.log.info('没有找到原始 MXU 配置备份，跳过连接前等待还原（不改动现有值）');
+      return { name: 'connect-delay-revert', skipped: true, reason: 'no-backup' };
+    }
+    const currentHasField = Object.prototype.hasOwnProperty.call(data.settings, 'preActionConnectDelaySec');
+    const currentValue = data.settings.preActionConnectDelaySec;
+    if (currentHasField === originalHasField && (!originalHasField || currentValue === originalValue)) {
+      this.log.info('MXU 连接前等待已是备份中的原始状态，无需恢复');
+      return { name: 'connect-delay-revert', skipped: true, reason: 'already-original' };
     }
     const backup = this.backupFile(file);
     try {
-      delete data.settings.preActionConnectDelaySec;
+      if (originalHasField) data.settings.preActionConnectDelaySec = originalValue;
+      else delete data.settings.preActionConnectDelaySec;
       this.writeJson(file, data);
     } catch (err) {
       try {
@@ -1792,8 +1823,225 @@ class Patcher {
       }
       throw err;
     }
-    this.log.info('已移除 MXU 连接前等待覆盖值，恢复默认 5 秒（需重启 MXU 生效）');
+    if (originalHasField) {
+      this.log.info(`已将 MXU 连接前等待恢复为原备份中的 ${originalValue} 秒（需重启 MXU 生效）`);
+    } else {
+      this.log.info('已移除 MXU 连接前等待覆盖值，恢复默认 5 秒（需重启 MXU 生效）');
+    }
     return { name: 'connect-delay-revert', patched: true };
+  }
+
+  isLocalHotkeyPatchedByUs() {
+    const file = this.getHotkeyConfigFile();
+    if (!file) return false;
+    const backups = this.listBackups(path.basename(file)).slice().reverse();
+    for (const backup of backups) {
+      try {
+        const data = this.readJson(backup.file);
+        if (
+          data &&
+          data.settings &&
+          data.settings.hotkeys &&
+          typeof data.settings.hotkeys === 'object' &&
+          data.settings.hotkeys.globalEnabled !== false
+        ) {
+          return true;
+        }
+      } catch (_) {
+        // 跳过损坏备份
+      }
+    }
+    return false;
+  }
+
+  restoreOriginalInterfaceVersionForFullRestore() {
+    const file = this.resolveInterfaceFile();
+    if (!file) {
+      this.log.warn('未找到 interface.json，跳过版本状态还原');
+      return { name: 'interface-revert', skipped: true, reason: 'missing' };
+    }
+    const current = this.readJson(file);
+    const meta = this.readVersionMeta();
+    const sourceParsed = meta ? parseVersionForStatus(meta.sourceVersion) : null;
+    if (
+      meta &&
+      meta.currentVersion === current.version &&
+      sourceParsed &&
+      sourceParsed.base &&
+      meta.sourceVersion !== current.version
+    ) {
+      this.backupFile(file);
+      const oldVersion = current.version;
+      current.version = meta.sourceVersion;
+      this.writeJson(file, current);
+      this.log.info(`已恢复初始版本状态: ${oldVersion} -> ${meta.sourceVersion}`);
+      return { name: 'interface-revert', patched: true };
+    }
+    return this.revertInterface();
+  }
+
+  cleanupRestoreArtifacts() {
+    let changed = false;
+    const taskDir = this.getTasksDir();
+    for (const fileName of [LAUNCH_TASK_FILE, LEGACY_TASK_FILE]) {
+      const file = path.join(taskDir, fileName);
+      if (fs.existsSync(file)) {
+        try {
+          fs.unlinkSync(file);
+          changed = true;
+        } catch (_) {
+          // 清理失败由后续状态提示
+        }
+      }
+    }
+
+    const { file: interfaceFile } = this.getInterfaceData();
+    if (interfaceFile) {
+      changed =
+        this.removeInterfaceImports([
+          'tasks/MaaEndPatcherLaunchTasks.json',
+          'tasks/MaaEndPatcherLegacyCrafting.json',
+        ]) || changed;
+    }
+
+    const base = this.getBaseDir();
+    const resourceDirs = [
+      ...new Set([
+        this.getResourceDir(),
+        path.join(base, 'resource'),
+        path.join(this.root, 'resource'),
+        path.join(this.root, 'assets', 'resource'),
+      ]),
+    ];
+    for (const dir of resourceDirs) {
+      for (const relative of [
+        LAUNCH_HELPER_FILE,
+        path.join('pipeline', LAUNCH_PIPELINE_FILE),
+        path.join('pipeline', LEGACY_PIPELINE_FILE),
+      ]) {
+        const file = path.join(dir, relative);
+        if (fs.existsSync(file)) {
+          try {
+            fs.unlinkSync(file);
+            changed = true;
+          } catch (_) {
+            // 清理失败由后续状态提示
+          }
+        }
+      }
+    }
+    const adbDirs = [
+      ...new Set([
+        path.join(base, 'resource_adb'),
+        path.join(this.root, 'resource_adb'),
+        path.join(this.root, 'assets', 'resource_adb'),
+      ]),
+    ];
+    for (const dir of adbDirs) {
+      const file = path.join(dir, 'pipeline', LEGACY_ADB_PIPELINE_FILE);
+      if (fs.existsSync(file)) {
+        try {
+          fs.unlinkSync(file);
+          changed = true;
+        } catch (_) {
+          // 清理失败由后续状态提示
+        }
+      }
+    }
+
+    // 极端情况下（上一次撤销中途失败等）清理遗留的自有节点前缀；不会动 MaaEnd 原生节点。
+    for (const nodeFile of [this.getNodesFile(), this.getAdbNodesFile()].filter(Boolean)) {
+      try {
+        const data = this.readJson(nodeFile);
+        let nodeChanged = false;
+        for (const key of Object.keys(data)) {
+          if (key.startsWith('MaaEndPatcherLaunch') || key.startsWith('MaaEndPatcherLegacy')) {
+            delete data[key];
+            nodeChanged = true;
+          }
+        }
+        if (nodeChanged) {
+          this.backupFile(nodeFile);
+          this.writeJson(nodeFile, data);
+          changed = true;
+        }
+      } catch (_) {
+        // 结构异常时不强行修改
+      }
+    }
+
+    const metaFile = this.getVersionMetaFile();
+    if (fs.existsSync(metaFile)) {
+      try {
+        fs.unlinkSync(metaFile);
+      } catch (_) {
+        // 元数据清理失败不影响补丁撤销
+      }
+    }
+    return changed;
+  }
+
+  restoreAllPatches() {
+    const results = [];
+    const run = (name, fn) => {
+      try {
+        const result = fn();
+        if (Array.isArray(result)) results.push(...result);
+        else if (result) results.push(result);
+      } catch (err) {
+        results.push({ name, failed: true, reason: err && err.message ? err.message : String(err) });
+      }
+    };
+
+    // 顺序很重要：先移除启动/制作补丁，再让传送补丁的“补丁后结构”校验能匹配回原始状态。
+    run('launch-order-revert', () => this.revertLaunchOrder());
+    run('legacy-crafting-revert', () => this.revertLegacyCrafting());
+    run('teleport-revert', () => this.revertTeleport());
+    run('zipline-always-revert', () => this.revertZiplineAlways());
+    run('connect-delay-revert', () => this.revertConnectDelay());
+    if (this.isLocalHotkeyPatchedByUs()) {
+      run('local-hotkey-revert', () => this.revertLocalHotkey());
+    } else {
+      results.push({ name: 'local-hotkey-revert', skipped: true, reason: 'not-patched-by-tool' });
+    }
+    run('interface-revert', () => this.restoreOriginalInterfaceVersionForFullRestore());
+
+    try {
+      this.cleanupRestoreArtifacts();
+    } catch (err) {
+      results.push({
+        name: 'restore-cleanup',
+        failed: true,
+        reason: err && err.message ? err.message : String(err),
+      });
+    }
+
+    const failed = results.filter((r) => r.failed);
+    if (failed.length > 0) {
+      this.log.error(
+        '一键还原存在失败项:',
+        failed.map((r) => `${r.name}: ${r.reason || '未知错误'}`).join('；')
+      );
+      return {
+        name: 'restore-all',
+        failed: true,
+        reason: failed.map((r) => `${r.name}: ${r.reason || '未知错误'}`).join('；'),
+        details: results,
+      };
+    }
+    const patched = results.some((r) => r.patched || r.patched > 0);
+    if (patched) {
+      this.log.info('已一键撤销本工具补丁并清理生成文件（保留 MaaEnd 自身更新与备份目录）');
+    } else {
+      this.log.info('没有需要还原的本工具补丁（备份目录保留）');
+    }
+    return {
+      name: 'restore-all',
+      patched,
+      skipped: !patched,
+      reason: patched ? undefined : 'already-clean',
+      details: results,
+    };
   }
 
   revertInterface() {
@@ -2279,11 +2527,18 @@ function parseArgs(argv) {
   if (connectDelay !== null && flags.includes('revert-connect-delay')) {
     throw new Error('不能同时设置和撤销连接前等待（--connect-delay / --revert-connect-delay）');
   }
+  if (flags.includes('restore-all')) {
+    const otherFlags = flags.filter((flag) => flag !== 'restore-all');
+    if (otherFlags.length > 0 || versionStatus !== null || connectDelay !== null) {
+      throw new Error('--restore-all 不能与其它功能参数同时使用');
+    }
+  }
   return {
     root: rootArg !== null ? path.resolve(rootArg) : DEFAULT_ROOT,
     flags: new Set(flags),
     versionStatus,
     connectDelay,
+    restoreAll: flags.includes('restore-all'),
     help,
   };
 }
@@ -2295,6 +2550,7 @@ function printUsage(logger = log) {
       '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --zipline-always  --unblock-files  --all',
       '版本状态: --version-status <stable|beta|debug>（正式版/公测版/调试版），不能与 --auto-update 同用',
       '隐藏设置: --connect-delay <0-60>（MXU 连接前稳定等待秒数，默认 5；5 会移除覆盖值）',
+      '一键还原: --restore-all（撤销本工具全部补丁并清理生成文件，保留 MaaEnd 自身更新与备份）',
       '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting  --revert-zipline-always  --revert-connect-delay',
       '不带功能参数时默认应用 auto-update、teleport、launch-order、legacy-crafting，并清除 Windows 下载来源阻止标记（local-hotkey 需显式指定）。',
       '仅解除 Windows 文件阻止标记可单独运行: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] --unblock-files',
@@ -2416,6 +2672,9 @@ function runCli(argv, options = {}) {
 
   const applyResults = [];
   const apply = (fallback, fn) => applyResults.push(safeInvoke(fn, fallback, logger));
+  if (parsed.restoreAll) {
+    apply('restore-all', () => patcher.restoreAllPatches());
+  } else {
   if (applyByFlag['unblock-files']) {
     apply('unblock-files', () => {
       // 同时清理补丁工具自身目录（含内置 runtime、GUI 内部文件、使用说明等），
@@ -2470,6 +2729,7 @@ function runCli(argv, options = {}) {
     apply('connect-delay', () => patcher.patchConnectDelay(parsed.connectDelay));
   }
   if (applyByFlag['local-hotkey']) apply('local-hotkey', () => patcher.patchLocalHotkey());
+  }
 
   if (applyResults.length > 0) {
     logger.info('---- 补丁结果 ----');
@@ -2477,7 +2737,7 @@ function runCli(argv, options = {}) {
       if (r.failed) {
         logger.info(`[失败] ${r.name} (${r.reason || '未知错误'})`);
       } else if (r.patched || r.patched > 0) {
-        logger.info(`[已应用] ${r.name}`);
+        logger.info(`${parsed.restoreAll ? '[已还原]' : '[已应用]'} ${r.name}`);
       } else {
         logger.info(`[跳过] ${r.name} (${r.reason || '无需修改'})`);
       }
@@ -2493,7 +2753,11 @@ function runCli(argv, options = {}) {
   }
   if (revertRequested && !applyRequested) return 0;
   if (patched.length > 0 || revertRequested) {
-    logger.info('补丁应用完成。如果之后 MaaEnd 更新覆盖了这些文件，请重新运行本工具。');
+    logger.info(
+      parsed.restoreAll
+        ? '一键还原完成。'
+        : '补丁应用完成。如果之后 MaaEnd 更新覆盖了这些文件，请重新运行本工具。'
+    );
   } else {
     logger.info('所选补丁均已是最新状态，无需修改。');
   }

@@ -1334,6 +1334,80 @@ function Show-RestoreDialog {
     [void]$dlg.ShowDialog()
 }
 
+function Invoke-OneClickRestore {
+    param([string]$Root)
+    $Root = Normalize-RootPath $Root
+    if (-not (Test-DirectoryPath $Root) -or -not (Find-InterfacePath -Root $Root)) {
+        Write-Log "错误：$Root 不是有效的 MaaEnd 目录（未找到 interface.json）"
+        [System.Windows.Forms.MessageBox]::Show('请先选择有效的 MaaEnd 目录。', '一键还原', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $s = Get-PatchStatus -Root $Root
+    $hasApplied = ($s.AutoUpdate -like '已禁用*') -or
+        ($s.AutoTeleport -like '已恢复*') -or
+        ($s.LocalHotkey -eq '仅前台（已应用）') -or
+        ($s.LaunchTasks -eq '已启用') -or
+        ($s.LegacyCrafting -eq '已启用') -or
+        ($s.ZiplineAlways -eq '已解锁') -or
+        [bool]$s.ConnectDelayConfigured
+    $backupDir = Join-Path $Root 'cache\maaend-patcher-backup'
+    $hasBackups = $false
+    if (Test-DirectoryPath $backupDir) {
+        $hasBackups = @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+-' }).Count -gt 0
+    }
+    if (-not $hasApplied -and -not $hasBackups) {
+        Write-Log '一键还原：没有发现需要还原的本工具补丁或备份。'
+        [System.Windows.Forms.MessageBox]::Show(
+            '没有发现需要还原的本工具补丁或备份。',
+            '一键还原',
+            'OK',
+            'Information'
+        ) | Out-Null
+        return
+    }
+
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        "将一键还原本工具添加的全部补丁：`n`n- 版本状态恢复到最初版本`n- 撤销库存转移补丁、启动游戏任务链、旧版制作兼容`n- 恢复快捷键、滑索隐藏选项与连接前等待的原始配置`n- 清理本工具生成的任务/Pipeline 文件、导入与版本记录`n`n会保留 MaaEnd 自身更新内容及备份目录；若 MaaEnd 已更新相关文件，不会用旧备份强行覆盖新版结构。`n`n还原前会先尝试结束本目录的 MaaEnd/MXU 进程。是否继续？",
+        '一键还原备份',
+        'YesNo',
+        'Warning'
+    )
+    if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-Log '用户取消一键还原。'
+        return
+    }
+
+    Set-BusyState $true
+    try {
+        if (-not (Stop-MaaEndProcess -Root $Root)) {
+            Write-Log '已中止一键还原：MaaEnd/MXU 进程无法结束。'
+            return
+        }
+        Write-Log '开始一键还原本工具全部补丁...'
+        $ok = Invoke-Patcher -Root $Root -Actions @('--restore-all')
+        if ($ok) {
+            Write-Log '一键还原完成。'
+            [System.Windows.Forms.MessageBox]::Show(
+                "一键还原完成。`n`n已撤销本工具补丁并恢复原始配置；备份仍保留在 cache\maaend-patcher-backup。`n`n若 MaaEnd 更新过相关文件，为保护新版结构可能跳过少数旧补丁项，详情见日志。",
+                '一键还原',
+                'OK',
+                'Information'
+            ) | Out-Null
+        } else {
+            Write-Log '一键还原失败，请查看上方日志。'
+            [System.Windows.Forms.MessageBox]::Show(
+                '一键还原未完全成功，请查看日志中的失败项。',
+                '一键还原',
+                'OK',
+                'Warning'
+            ) | Out-Null
+        }
+    } finally {
+        Set-BusyState $false
+    }
+}
+
 function Get-ValidRootFromUi {
     $root = Normalize-RootPath $txtRoot.Text
     if ([string]::IsNullOrWhiteSpace($root)) {
@@ -1559,10 +1633,13 @@ $btnStart.Size = New-Object System.Drawing.Size(110, 35)
 $form.Controls.Add($btnStart)
 
 $btnRestore = New-Object System.Windows.Forms.Button
-$btnRestore.Text = '还原备份'
+$btnRestore.Text = '一键还原'
 $btnRestore.Location = New-Object System.Drawing.Point(252, 525)
 $btnRestore.Size = New-Object System.Drawing.Size(110, 35)
 $form.Controls.Add($btnRestore)
+
+$toolTipRestore = New-Object System.Windows.Forms.ToolTip
+$toolTipRestore.SetToolTip($btnRestore, '一键撤销本工具的全部补丁，并清理生成的任务/Pipeline 文件、导入与版本记录；不需要逐个选择备份文件。保留 MaaEnd 自身更新与备份目录。')
 
 $btnOpen = New-Object System.Windows.Forms.Button
 $btnOpen.Text = '打开目录'
@@ -1727,7 +1804,7 @@ $btnStart.Add_Click({
 
 $btnRestore.Add_Click({
     $root = $txtRoot.Text.Trim()
-    Show-RestoreDialog -Root $root
+    Invoke-OneClickRestore -Root $root
     Update-StatusDisplay
 })
 
