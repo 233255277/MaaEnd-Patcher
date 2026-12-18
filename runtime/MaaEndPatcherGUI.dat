@@ -556,7 +556,7 @@ function Update-StatusDisplay {
         $lblLaunch.Text = '启动游戏任务：-'
         $lblLegacy.Text = '旧版制作兼容：-'
         $lblZipline.Text = '滑索隐藏选项：-'
-        $numConnectDelay.Enabled = $false
+        $txtConnectDelay.Enabled = $false
         $lblConnectHint.Text = '秒（目录无效）'
         $lblSummary.Text = '补丁状态：目录无效'
         $lblAdmin.Text = "权限：$adminText"
@@ -574,7 +574,7 @@ function Update-StatusDisplay {
     $lblLaunch.Text = "启动游戏任务：$($s.LaunchTasks)"
     $lblLegacy.Text = "旧版制作兼容：$($s.LegacyCrafting)"
     $lblZipline.Text = "滑索隐藏选项：$($s.ZiplineAlways)"
-    $numConnectDelay.Enabled = [bool]$s.MxuConfigPresent
+    $txtConnectDelay.Enabled = [bool]$s.MxuConfigPresent
     if ($s.MxuConfigPresent) {
         $lblConnectHint.Text = '秒（默认 5，修改需重启 MXU）'
     } else {
@@ -596,7 +596,7 @@ function Update-StatusDisplay {
         $chkLaunchOrder.Checked = ($s.LaunchTasks -eq '已启用')
         $chkLegacyCrafting.Checked = ($s.LegacyCrafting -eq '已启用')
         $chkZiplineAlways.Checked = ($s.ZiplineAlways -eq '已解锁')
-        $numConnectDelay.Value = [decimal]$s.ConnectDelay
+        $txtConnectDelay.Text = [string]$s.ConnectDelay
     }
     $script:LastStatusRoot = $normalizedRoot
     [void](Save-RootPath -Root $normalizedRoot)
@@ -793,8 +793,22 @@ function Sync-PatchState {
         $actions += '--revert-zipline-always'
     }
 
+    $connectDelayTarget = $null
     if ($s.MxuConfigPresent) {
-        $desiredDelay = [int]$numConnectDelay.Value
+        $parsedDelay = 0
+        $delayText = ([string]$txtConnectDelay.Text).Trim()
+        if (-not [int]::TryParse($delayText, [ref]$parsedDelay) -or $parsedDelay -lt 0 -or $parsedDelay -gt 60) {
+            Write-Log '错误：连接前等待必须是 0–60 的整数。'
+            [System.Windows.Forms.MessageBox]::Show(
+                "连接前等待必须是 0–60 的整数（当前输入：$delayText）。",
+                '连接前等待',
+                'OK',
+                'Warning'
+            ) | Out-Null
+            return $false
+        }
+        $desiredDelay = $parsedDelay
+        $connectDelayTarget = $desiredDelay
         $currentDelay = [int]$s.ConnectDelay
         if (($desiredDelay -ne $currentDelay) -or ($desiredDelay -eq 5 -and $s.ConnectDelayConfigured)) {
             Write-Log '将修改 MXU 配置中的「连接前稳定等待」；请确保 MXU 已退出，否则修改可能被运行中的 MXU 覆盖。'
@@ -853,7 +867,7 @@ function Sync-PatchState {
     }
 
     if ($s.MxuConfigPresent) {
-        $expectedDelay = [int]$numConnectDelay.Value
+        $expectedDelay = [int]$connectDelayTarget
         if (-not $after.MxuConfigPresent) {
             $problems += '连接前等待设置未生效（找不到 MXU 配置文件）'
         } elseif ([int]$after.ConnectDelay -ne $expectedDelay) {
@@ -1586,13 +1600,11 @@ $grpStatus.Controls.Add($chkZiplineAlways)
 $toolTipZiplineAlways = New-Object System.Windows.Forms.ToolTip
 $toolTipZiplineAlways.SetToolTip($chkZiplineAlways, '官方在 MaaEnd 中隐藏了 ZiplineRouting 的 Always（始终启用）选项。勾选并应用后会在 MXU 的“寻路时使用滑索”下拉框中增加“始终启用”；默认仍是“跟随任务”，可随时撤销恢复隐藏。')
 
-$numConnectDelay = New-Object System.Windows.Forms.NumericUpDown
-$numConnectDelay.Minimum = 0
-$numConnectDelay.Maximum = 60
-$numConnectDelay.Value = 5
-$numConnectDelay.Location = New-Object System.Drawing.Point(330, 226)
-$numConnectDelay.Size = New-Object System.Drawing.Size(60, 25)
-$grpStatus.Controls.Add($numConnectDelay)
+$txtConnectDelay = New-Object System.Windows.Forms.TextBox
+$txtConnectDelay.Text = '5'
+$txtConnectDelay.Location = New-Object System.Drawing.Point(330, 226)
+$txtConnectDelay.Size = New-Object System.Drawing.Size(60, 23)
+$grpStatus.Controls.Add($txtConnectDelay)
 
 $lblConnectHint = New-Object System.Windows.Forms.Label
 $lblConnectHint.Text = '秒（默认 5，修改需重启 MXU）'
@@ -1602,7 +1614,7 @@ $grpStatus.Controls.Add($lblConnectHint)
 
 # MXU 未公开配置 preActionConnectDelaySec（默认 5 秒）：前置动作就绪/ADB 连接成功后、连接前的稳定等待。
 $toolTipConnectDelay = New-Object System.Windows.Forms.ToolTip
-$toolTipConnectDelay.SetToolTip($numConnectDelay, 'MXU 隐藏配置 settings.preActionConnectDelaySec（0–60 秒，默认 5）。调大可缓解启动慢、窗口未就绪导致的连接/识别失败；调小可加快启动。修改前请退出 MXU，应用后需重启 MXU；设为 5 会移除覆盖值恢复默认。')
+$toolTipConnectDelay.SetToolTip($txtConnectDelay, 'MXU 隐藏配置 settings.preActionConnectDelaySec（0–60 秒，默认 5）。调大可缓解启动慢、窗口未就绪导致的连接/识别失败；调小可加快启动。修改前请退出 MXU，应用后需重启 MXU；设为 5 会移除覆盖值恢复默认。')
 
 # 日志
 $grpLog = New-Object System.Windows.Forms.GroupBox
