@@ -22,6 +22,7 @@ const {
   LAUNCH_TASK_FILE,
   LAUNCH_PIPELINE_FILE,
   LAUNCH_HELPER_FILE,
+  LAUNCH_HELPER_VBS,
   LAUNCH_PC_PREFIX,
   LAUNCH_CLOUD_PREFIX,
   LAUNCH_REGION_OPTION,
@@ -484,6 +485,8 @@ test('--restore-all 一键撤销全部补丁并清理生成文件，保留原始
   assert.equal(fs.existsSync(path.join(root, 'tasks', LAUNCH_TASK_FILE)), false);
   assert.equal(fs.existsSync(path.join(root, 'tasks', LEGACY_TASK_FILE)), false);
   assert.equal(fs.existsSync(path.join(root, 'resource', LAUNCH_HELPER_FILE)), false);
+  assert.equal(fs.existsSync(path.join(root, 'resource', LAUNCH_HELPER_VBS)), false);
+  assert.equal(fs.existsSync(path.join(root, 'resource', LAUNCH_HELPER_VBS)), false);
   assert.equal(fs.existsSync(path.join(root, 'cache', 'maaend-patcher-version.json')), false);
 
   const nodes = readJson(path.join(root, 'resource', 'pipeline', 'nodes.json'));
@@ -664,24 +667,35 @@ test('--launch-order 生成可排序的 PC/网页启动任务，保留顶部 pre
   assert.deepEqual(regionOption.cases.map((x) => x.name), ['CN', 'Global', 'Steam']);
   for (const regionCase of regionOption.cases) {
     const args = regionCase.pipeline_override[`${LAUNCH_PC_PREFIX}Start`].args;
-    assert.equal(args[args.length - 2], '-Region');
     assert.equal(args[args.length - 1], regionCase.name);
-    assert.equal(args[args.indexOf('-Mode') + 1], 'PC');
+    assert.equal(args[args.length - 2], 'PC');
+    assert.ok(args.includes(`{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`));
   }
 
   const nodes = readJson(path.join(root, 'resource', 'pipeline', 'nodes.json'));
   const pcStart = nodes[`${LAUNCH_PC_PREFIX}Start`];
   assert.equal(pcStart.action, 'Command');
-  assert.equal(pcStart.exec, 'powershell.exe');
-  assert.ok(pcStart.args.includes('{RESOURCE_DIR}/../resource/MaaEndPatcherLaunchTask.ps1'));
-  assert.equal(pcStart.args[pcStart.args.indexOf('-File') + 1], '{RESOURCE_DIR}/../resource/MaaEndPatcherLaunchTask.ps1');
+  assert.equal(pcStart.exec, 'wscript.exe');
+  assert.deepEqual(pcStart.args, [
+    '//B',
+    '//NoLogo',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`,
+    'PC',
+    'CN',
+  ]);
   assert.equal(pcStart.next[0], `${LAUNCH_PC_PREFIX}Bind`);
   assert.equal(nodes[`${LAUNCH_PC_PREFIX}Bind`].action, 'BindTarget');
   assert.equal(nodes[`${LAUNCH_PC_PREFIX}Bind`].win32.class_regex, 'UnityWndClass');
   assert.equal(nodes[`${LAUNCH_PC_PREFIX}Bind`].bind_timeout, 30000);
   assert.equal(nodes[`${LAUNCH_CLOUD_PREFIX}Start`].action, 'Command');
   const cloudArgs = nodes[`${LAUNCH_CLOUD_PREFIX}Start`].args;
-  assert.equal(cloudArgs[cloudArgs.indexOf('-Mode') + 1], 'CloudWeb');
+  assert.equal(nodes[`${LAUNCH_CLOUD_PREFIX}Start`].exec, 'wscript.exe');
+  assert.deepEqual(cloudArgs, [
+    '//B',
+    '//NoLogo',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`,
+    'CloudWeb',
+  ]);
   assert.equal(nodes[`${LAUNCH_CLOUD_PREFIX}Bind`].win32.class_regex, '^MaaEnd\\.CloudShell$');
   assert.equal(nodes[`${LAUNCH_CLOUD_PREFIX}Bind`].win32.window_regex, '^MaaEnd CloudShell');
 
@@ -696,7 +710,16 @@ test('--launch-order 生成可排序的 PC/网页启动任务，保留顶部 pre
   assert.match(helper, /ProcessStartInfo/);
   assert.match(helper, /\.Replace\('"', '\\"'\)/);
   assert.match(helper, /Get-Process -Name \$waitProcessName/);
+  assert.match(helper, /\$shouldWaitForExit/);
+  assert.match(helper, /MainWindowHandle/);
   assert.match(helper, /\$waitDeadline = \[DateTime\]::UtcNow\.AddSeconds\(6\)/);
+
+  const helperVbsPath = path.join(root, 'resource', LAUNCH_HELPER_VBS);
+  const helperVbs = fs.readFileSync(helperVbsPath, 'utf8');
+  assert.match(helperVbs, /WScript\.Shell/);
+  assert.match(helperVbs, /Run\(cmd, 0, True\)/);
+  assert.match(helperVbs, /-WindowStyle Hidden/);
+  assert.match(helperVbs, /MaaEndPatcherLaunchTask\.ps1/);
 
   const logger2 = makeLogger();
   assert.equal(runCli([root, '--launch-order'], { logger: logger2 }), 0, closeLogs(logger2));
@@ -705,6 +728,52 @@ test('--launch-order 生成可排序的 PC/网页启动任务，保留顶部 pre
     1
   );
   assert.match(closeLogs(logger2), /launch-order.*already-patched|任务链启动任务已存在/);
+});
+
+test('旧版 PowerShell 启动节点可被 --launch-order 升级为隐藏 wscript 外壳', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--launch-order'], { logger: makeLogger() }), 0);
+  const nodesFile = path.join(root, 'resource', 'pipeline', 'nodes.json');
+  const nodes = readJson(nodesFile);
+  nodes[`${LAUNCH_PC_PREFIX}Start`].exec = 'powershell.exe';
+  nodes[`${LAUNCH_PC_PREFIX}Start`].args = [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_FILE}`,
+    '-Mode',
+    'PC',
+    '-Region',
+    'CN',
+  ];
+  nodes[`${LAUNCH_CLOUD_PREFIX}Start`].exec = 'powershell.exe';
+  nodes[`${LAUNCH_CLOUD_PREFIX}Start`].args = [
+    '-NoProfile',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_FILE}`,
+    '-Mode',
+    'CloudWeb',
+  ];
+  writeJson(nodesFile, nodes);
+  fs.rmSync(path.join(root, 'resource', LAUNCH_HELPER_VBS), { force: true });
+
+  const logger = makeLogger();
+  assert.equal(runCli([root, '--launch-order'], { logger }), 0, closeLogs(logger));
+  const upgraded = readJson(nodesFile);
+  assert.equal(upgraded[`${LAUNCH_PC_PREFIX}Start`].exec, 'wscript.exe');
+  assert.equal(upgraded[`${LAUNCH_CLOUD_PREFIX}Start`].exec, 'wscript.exe');
+  assert.ok(upgraded[`${LAUNCH_PC_PREFIX}Start`].args.includes(
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`
+  ));
+  assert.ok(fs.existsSync(path.join(root, 'resource', LAUNCH_HELPER_VBS)));
+
+  const logger2 = makeLogger();
+  assert.equal(runCli([root, '--launch-order'], { logger: logger2 }), 0, closeLogs(logger2));
+  assert.match(closeLogs(logger2), /already-patched|任务链启动任务已存在/);
 });
 
 test('默认应用同时落地全部新功能且不自动开启 local-hotkey；二次运行无变化', (t) => {
@@ -1064,7 +1133,13 @@ test('仅存在 PC 预任务时，仅为可用模式生成任务并使用预任�
   assert.equal(taskData.option[LAUNCH_REGION_OPTION].default_case, 'Steam');
   const nodes = readJson(path.join(root, 'resource', 'pipeline', 'nodes.json'));
   const baseArgs = nodes[`${LAUNCH_PC_PREFIX}Start`].args;
-  assert.equal(baseArgs[baseArgs.indexOf('-Region') + 1], 'Steam');
+  assert.equal(baseArgs[baseArgs.length - 1], 'Steam');
+  assert.equal(baseArgs[baseArgs.length - 2], 'PC');
+  assert.deepEqual(baseArgs.slice(0, 3), [
+    '//B',
+    '//NoLogo',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`,
+  ]);
   assert.equal(nodes[`${LAUNCH_CLOUD_PREFIX}Start`], undefined);
 });
 

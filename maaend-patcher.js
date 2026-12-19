@@ -40,6 +40,7 @@ const LEGACY_BATCH_PREFIX = 'MaaEndPatcherLegacyBatch_';
 const LAUNCH_TASK_FILE = 'MaaEndPatcherLaunchTasks.json';
 const LAUNCH_PIPELINE_FILE = 'MaaEndPatcherLaunchTasks.json';
 const LAUNCH_HELPER_FILE = 'MaaEndPatcherLaunchTask.ps1';
+const LAUNCH_HELPER_VBS = 'MaaEndPatcherLaunchTask.vbs';
 const LAUNCH_PC_PREFIX = 'MaaEndPatcherLaunchGamePC';
 const LAUNCH_CLOUD_PREFIX = 'MaaEndPatcherLaunchCloudWeb';
 const LAUNCH_REGION_OPTION = 'MaaEndPatcherLaunchGamePCRegion';
@@ -735,28 +736,21 @@ function buildLegacyTasks(controllers, group) {
 
 function launchPcArgs(region) {
   return [
-    '-NoProfile',
-    '-ExecutionPolicy',
-    'Bypass',
-    '-File',
+    '//B',
+    '//NoLogo',
     // {RESOURCE_DIR} 是最后加载的资源目录：PC 为 resource，CloudWeb 为 resource_cloud_web。
     // 统一通过 ../resource 回到存放辅助脚本的基座 resource 目录。
-    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_FILE}`,
-    '-Mode',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`,
     'PC',
-    '-Region',
     String(region),
   ];
 }
 
 function launchCloudArgs() {
   return [
-    '-NoProfile',
-    '-ExecutionPolicy',
-    'Bypass',
-    '-File',
-    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_FILE}`,
-    '-Mode',
+    '//B',
+    '//NoLogo',
+    `{RESOURCE_DIR}/../resource/${LAUNCH_HELPER_VBS}`,
     'CloudWeb',
   ];
 }
@@ -791,7 +785,8 @@ function buildLaunchNodes(options = {}) {
     nodes[`${LAUNCH_PC_PREFIX}Start`] = {
       desc: '任务链内启动游戏（PC）：调用 MaaEnd 自带 go-service 预任务处理区服、启动器、设置与窗口等待',
       action: 'Command',
-      exec: 'powershell.exe',
+      // 使用 GUI 子系统的 wscript 静默承载 PowerShell，避免弹出可见的空白管理员控制台。
+      exec: 'wscript.exe',
       args: launchPcArgs(defaultRegion),
       next: [`${LAUNCH_PC_PREFIX}Bind`],
     };
@@ -813,7 +808,7 @@ function buildLaunchNodes(options = {}) {
     nodes[`${LAUNCH_CLOUD_PREFIX}Start`] = {
       desc: '任务链内启动游戏（网页）：调用 MaaEnd 自带 go-service 预任务打开云终末地外壳',
       action: 'Command',
-      exec: 'powershell.exe',
+      exec: 'wscript.exe',
       args: launchCloudArgs(),
       next: [`${LAUNCH_CLOUD_PREFIX}Bind`],
     };
@@ -914,10 +909,16 @@ function buildLaunchHelperScript() {
     "$agentRoot = Split-Path -Parent (Split-Path -Parent $agent)",
     '# CloseGame 的等待上限是 5 秒；离开后给旧进程一点收尾时间，避免 go-service 误判',
     '# “游戏仍在运行”而跳过启动，或绑定到尚未销毁的旧窗口/旧外壳。',
+    '# 但目标已经正常运行（存在可见主窗口）时不再空等 6 秒，直接交给 go-service 判断“已在运行”。',
     "$waitProcessName = if ($Mode -eq 'CloudWeb') { 'maaend-cloud' } else { 'Endfield' }",
-    '$waitDeadline = [DateTime]::UtcNow.AddSeconds(6)',
-    'while ((Get-Process -Name $waitProcessName -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $waitDeadline) {',
-    '    Start-Sleep -Milliseconds 300',
+    '$waitProcesses = @(Get-Process -Name $waitProcessName -ErrorAction SilentlyContinue)',
+    '$hasVisibleMainWindow = [bool]($waitProcesses | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1)',
+    '$shouldWaitForExit = ($waitProcesses.Count -gt 0) -and (-not $hasVisibleMainWindow)',
+    'if ($shouldWaitForExit) {',
+    '    $waitDeadline = [DateTime]::UtcNow.AddSeconds(6)',
+    '    while ((Get-Process -Name $waitProcessName -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $waitDeadline) {',
+    '        Start-Sleep -Milliseconds 300',
+    '    }',
     '}',
     '',
     'if ($Mode -eq \'CloudWeb\') {',
@@ -940,6 +941,38 @@ function buildLaunchHelperScript() {
     '$process = [System.Diagnostics.Process]::Start($psi)',
     '$process.WaitForExit()',
     'exit $process.ExitCode',
+    '',
+  ].join('\r\n');
+}
+
+/**
+ * 启动游戏的静默外壳：MaaFramework 以 wscript.exe 执行本 VBS，VBS 再以隐藏窗口运行 PowerShell 辅助脚本。
+ * 这样任务链启动游戏时不会弹出可见的空白管理员控制台，同时保留原来同步等待的语义。
+ */
+function buildLaunchHelperVbs() {
+  return [
+    'Option Explicit',
+    'On Error Resume Next',
+    'Dim fso, shell, scriptDir, psScript, psExe, modeArg, regionArg, cmd, rc, re',
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    'Set shell = CreateObject("WScript.Shell")',
+    'If WScript.Arguments.Count < 1 Then WScript.Quit 3',
+    'modeArg = WScript.Arguments(0)',
+    'If modeArg <> "PC" And modeArg <> "CloudWeb" Then WScript.Quit 3',
+    'regionArg = "CN"',
+    'If WScript.Arguments.Count >= 2 Then regionArg = WScript.Arguments(1)',
+    'Set re = New RegExp',
+    're.Pattern = "^[A-Za-z0-9_-]{1,16}$"',
+    'If Not re.Test(regionArg) Then regionArg = "CN"',
+    'scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)',
+    'psScript = fso.BuildPath(scriptDir, "' + LAUNCH_HELPER_FILE + '")',
+    'If Not fso.FileExists(psScript) Then WScript.Quit 2',
+    'psExe = fso.BuildPath(shell.ExpandEnvironmentStrings("%SystemRoot%"), "System32\\WindowsPowerShell\\v1.0\\powershell.exe")',
+    'If Not fso.FileExists(psExe) Then psExe = "powershell.exe"',
+    'cmd = """" & psExe & """ -NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psScript & """ -Mode " & modeArg & " -Region " & regionArg',
+    'rc = shell.Run(cmd, 0, True)',
+    'If Err.Number <> 0 Then WScript.Quit 1',
+    'WScript.Quit rc',
     '',
   ].join('\r\n');
 }
@@ -1916,6 +1949,7 @@ class Patcher {
     for (const dir of resourceDirs) {
       for (const relative of [
         LAUNCH_HELPER_FILE,
+        LAUNCH_HELPER_VBS,
         path.join('pipeline', LAUNCH_PIPELINE_FILE),
         path.join('pipeline', LEGACY_PIPELINE_FILE),
       ]) {
@@ -2430,6 +2464,7 @@ class Patcher {
     const resourceDir = this.getResourceDir();
     const taskFile = path.join(this.getTasksDir(), LAUNCH_TASK_FILE);
     const helperFile = path.join(resourceDir, LAUNCH_HELPER_FILE);
+    const helperVbsFile = path.join(resourceDir, LAUNCH_HELPER_VBS);
     const importPath = normalizeImportPath(path.relative(path.dirname(interfaceFile), taskFile));
 
     const nodeInstall = this.installPipelineNodes(nodes, LAUNCH_PIPELINE_FILE);
@@ -2440,6 +2475,7 @@ class Patcher {
     let changed = nodeInstall.changed;
     changed = this.writeFileIfChanged(taskFile, writeJsonText(taskFile, tasksData)) || changed;
     changed = this.writeFileIfChanged(helperFile, '\uFEFF' + buildLaunchHelperScript()) || changed;
+    changed = this.writeFileIfChanged(helperVbsFile, buildLaunchHelperVbs()) || changed;
     changed = this.ensureInterfaceImports([importPath]) || changed;
 
     if (!changed) {
@@ -2458,9 +2494,10 @@ class Patcher {
     }
     const taskFile = path.join(this.getTasksDir(), LAUNCH_TASK_FILE);
     const helperFile = path.join(this.getResourceDir(), LAUNCH_HELPER_FILE);
+    const helperVbsFile = path.join(this.getResourceDir(), LAUNCH_HELPER_VBS);
     const importPath = normalizeImportPath(path.relative(path.dirname(interfaceFile), taskFile));
     let changed = this.removeInterfaceImports([importPath]);
-    for (const file of [taskFile, helperFile]) {
+    for (const file of [taskFile, helperFile, helperVbsFile]) {
       if (fs.existsSync(file)) {
         fs.unlinkSync(file);
         changed = true;
@@ -2792,6 +2829,7 @@ module.exports = {
   buildLaunchRegionOption,
   buildLaunchTasks,
   buildLaunchHelperScript,
+  buildLaunchHelperVbs,
   launchPcArgs,
   launchCloudArgs,
   normalizeRegions,
@@ -2807,6 +2845,7 @@ module.exports = {
   LAUNCH_TASK_FILE,
   LAUNCH_PIPELINE_FILE,
   LAUNCH_HELPER_FILE,
+  LAUNCH_HELPER_VBS,
   LAUNCH_PC_PREFIX,
   LAUNCH_CLOUD_PREFIX,
   LAUNCH_REGION_OPTION,

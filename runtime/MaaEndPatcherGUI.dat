@@ -397,6 +397,8 @@ function Get-PatchStatus {
         LocalHotkey    = '未知'
         LaunchTasks    = '未启用'
         LegacyCrafting = '未启用'
+        LaunchNote     = ''
+        LegacyNote     = ''
         ZiplineAlways  = '未检测到'
         MxuConfigPresent      = $false
         ConnectDelay          = 5
@@ -515,6 +517,57 @@ function Get-PatchStatus {
         }
     }
 
+    # 控制器适用性提示：只看当前已保存的 MXU 实例实际使用的 controllerName。
+    # 状态本身仍表示“已启用”，但避免用户误以为所有任务在自己的配置里都能选到。
+    $instanceControllers = @()
+    if ($cfg -and $cfg.instances) {
+        $instanceControllers = @($cfg.instances |
+            ForEach-Object { if ($_.controllerName) { [string]$_.controllerName } } |
+            Where-Object { $_ } |
+            Sort-Object -Unique)
+    }
+    if ($instanceControllers.Count -gt 0) {
+        if ($status.LaunchTasks -eq '已启用') {
+            $hasPcInstance = $instanceControllers -contains 'Win32-Front'
+            $hasCloudInstance = $instanceControllers -contains 'CloudWeb'
+            if ($hasPcInstance -and $hasCloudInstance) {
+                $status.LaunchNote = '（PC/网页可选）'
+            } elseif ($hasCloudInstance) {
+                $status.LaunchNote = '（仅网页可选）'
+            } elseif ($hasPcInstance) {
+                $status.LaunchNote = '（仅PC可选）'
+            } else {
+                $status.LaunchNote = '（当前配置不可选）'
+            }
+        }
+        if ($status.LegacyCrafting -eq '已启用') {
+            $craftingSupported = @()
+            foreach ($craftingCandidate in @(
+                (Join-Path $assetRoot 'tasks/Crafting.json'),
+                (Join-Path $Root 'tasks/Crafting.json'),
+                (Join-Path $Root 'assets/tasks/Crafting.json')
+            )) {
+                if (Test-FilePath $craftingCandidate) {
+                    $craftingData = Get-JsonFile $craftingCandidate
+                    if ($craftingData -and $craftingData.task -and $craftingData.task[0] -and $craftingData.task[0].controller) {
+                        $craftingSupported = @($craftingData.task[0].controller | ForEach-Object { [string]$_ })
+                    }
+                    break
+                }
+            }
+            if ($craftingSupported.Count -gt 0) {
+                $applicableCount = @($instanceControllers | Where-Object { $craftingSupported -contains $_ }).Count
+                if ($applicableCount -eq 0) {
+                    $status.LegacyNote = '（当前配置不可选）'
+                } elseif ($applicableCount -lt $instanceControllers.Count) {
+                    $status.LegacyNote = '（部分配置不可选）'
+                }
+            } elseif (@($instanceControllers | Where-Object { $_ -ne 'CloudWeb' }).Count -eq 0) {
+                $status.LegacyNote = '（当前配置不可选）'
+            }
+        }
+    }
+
     $ziplineFile = $null
     foreach ($ziplineCandidate in @(
         (Join-Path $assetRoot 'tasks/setting/Zipline.json'),
@@ -556,6 +609,7 @@ function Update-StatusDisplay {
         $lblLaunch.Text = '启动游戏任务：-'
         $lblLegacy.Text = '旧版制作兼容：-'
         $lblZipline.Text = '滑索隐藏选项：-'
+        $lblConnectDelay.Text = '连接前等待：-'
         $txtConnectDelay.Enabled = $false
         $lblConnectHint.Text = '秒（目录无效）'
         $lblSummary.Text = '补丁状态：目录无效'
@@ -571,13 +625,15 @@ function Update-StatusDisplay {
     $lblTeleport.Text = "库存转移：$($s.AutoTeleport)"
     $lblNodes.Text = "库存转移流程：$($s.NodesReady)"
     $lblHotkey.Text = "快捷键：$($s.LocalHotkey)"
-    $lblLaunch.Text = "启动游戏任务：$($s.LaunchTasks)"
-    $lblLegacy.Text = "旧版制作兼容：$($s.LegacyCrafting)"
+    $lblLaunch.Text = "启动游戏任务：$($s.LaunchTasks)$($s.LaunchNote)"
+    $lblLegacy.Text = "旧版制作兼容：$($s.LegacyCrafting)$($s.LegacyNote)"
     $lblZipline.Text = "滑索隐藏选项：$($s.ZiplineAlways)"
     $txtConnectDelay.Enabled = [bool]$s.MxuConfigPresent
     if ($s.MxuConfigPresent) {
+        $lblConnectDelay.Text = "连接前等待：$($s.ConnectDelay) 秒"
         $lblConnectHint.Text = '秒（默认 5，修改需重启 MXU）'
     } else {
+        $lblConnectDelay.Text = '连接前等待：-'
         $lblConnectHint.Text = '秒（未找到 MXU 配置文件）'
     }
     $lblAdmin.Text = "权限：$adminText"
