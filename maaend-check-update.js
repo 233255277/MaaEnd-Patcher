@@ -304,10 +304,9 @@ function getOriginalVersion(root = ROOT) {
   if (currentIsDebug) {
     if (currentParsed) {
       const sameBase = candidates.filter((c) => c.parsed.base === currentParsed.base);
-      // 优先原始 beta/rc；中间状态切换可能留下更新的正式版备份，不能让它覆盖来源序号。
-      const prerelease = sameBase.find((c) => isUpdateableVersion(c.version) && c.parsed.prerelease);
-      if (prerelease) return prerelease.version;
-      if (sameBase.length) return sameBase[0].version;
+      // 与 restore-all 的 meta 损坏/丢失兜底一致：取最早的 same-base 非禁用备份（原始版本）。
+      // candidates 按时间戳从新到旧排列；原实现优先“最新预发布”可能取到中间态（如 stable→beta→debug 的 beta）。
+      if (sameBase.length) return sameBase[sameBase.length - 1].version;
       if (currentHasCustomSuffix) {
         const stripped = currentInterfaceVersion.replace(CUSTOM_SUFFIX_RE, '');
         if (parseVersionCore(stripped)) return stripped;

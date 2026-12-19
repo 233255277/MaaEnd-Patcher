@@ -2340,6 +2340,10 @@ class Patcher {
     if (!(current.settings && current.settings.hotkeys && current.settings.hotkeys.globalEnabled === false)) {
       return false;
     }
+    // 工具写入的“仅前台”初始形状只有 globalEnabled:false 一个键。
+    // 若当前还有 screenshot 等其它键（可能是用户/MXU 后来写入的原生配置），
+    // 不能仅凭“某个备份缺少 hotkeys”就认定整个快捷键是本工具改的，否则还原会误删原生设置。
+    const currentHotkeysToolShape = Object.keys(current.settings.hotkeys).length === 1;
     const backups = this.listBackups(path.basename(file)).slice().reverse();
     for (const backup of backups) {
       try {
@@ -2348,8 +2352,12 @@ class Patcher {
         const hadSettings = !!(data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings));
         const hotkeys = hadSettings ? data.settings.hotkeys : null;
         const hadHotkeys = !!(hotkeys && typeof hotkeys === 'object' && !Array.isArray(hotkeys));
-        // 原始配置可能完全没有 settings/hotkeys；这与 globalEnabled !== false 一样表示“本工具曾从原始状态打补丁”。
-        if (!hadHotkeys || hotkeys.globalEnabled !== false) return true;
+        if (hadHotkeys) {
+          if (hotkeys.globalEnabled !== false) return true;
+        } else if (currentHotkeysToolShape) {
+          // 原始配置可能完全没有 settings/hotkeys；仅当当前仍是工具创建的单一键形状时才归因本工具。
+          return true;
+        }
       } catch (_) {
         // 跳过损坏备份
       }
@@ -2602,17 +2610,31 @@ class Patcher {
     ) {
       originalVersion = versionMeta.sourceVersion;
     } else {
+      const currentBase = (parseVersionForStatus(current.version) || {}).base || '';
+      let earliestOtherBase = null;
       for (const backup of backups) {
         try {
           const data = this.readJson(backup.file);
           if (data.version && !isAutoUpdateDisabled(data)) {
-            originalVersion = data.version;
-            break;
+            if (!currentBase) {
+              originalVersion = data.version;
+              break;
+            }
+            const backupBase = (parseVersionForStatus(data.version) || {}).base || '';
+            if (backupBase === currentBase) {
+              originalVersion = data.version;
+              break;
+            }
+            if (!earliestOtherBase) earliestOtherBase = data.version;
           }
         } catch (_) {
-      // 跳过损坏备份，继续找更新的有效备份
+          // 跳过损坏备份，继续找更新的有效备份
         }
       }
+      // 与 update-check 的调试版兜底一致：优先最早的同 base 备份；没有同 base 时回到当前基版本，
+      // 避免 meta 损坏/丢失时把很久以前其它 base 的备份当成原始版本而错误降级。
+      if (!originalVersion && currentBase) originalVersion = `v${currentBase}`;
+      if (!originalVersion) originalVersion = earliestOtherBase;
     }
     if (!originalVersion) {
       this.log.warn('没有找到可用的 interface.json 原始版本备份，无法撤销自动更新补丁');
@@ -2780,10 +2802,17 @@ class Patcher {
       this.log.info('已从备份恢复原始快捷键设置');
     } else if (originalState) {
       // 原始配置没有 hotkeys（或整个 settings）：只撤销本工具添加/修改的字段，保留其它用户配置。
-      delete data.settings.hotkeys;
-      if (!originalState.hadSettings && Object.keys(data.settings).length === 0) delete data.settings;
-      this.writeJson(file, data);
-      this.log.info('已撤销快捷键补丁（原始配置没有 hotkeys，已移除本工具写入的快捷键字段）');
+      if (Object.keys(data.settings.hotkeys).length <= 1) {
+        delete data.settings.hotkeys;
+        if (!originalState.hadSettings && Object.keys(data.settings).length === 0) delete data.settings;
+        this.writeJson(file, data);
+        this.log.info('已撤销快捷键补丁（原始配置没有 hotkeys，已移除本工具写入的快捷键字段）');
+      } else {
+        // 当前 hotkeys 还包含 screenshot 等其它键，不能整体删除；只恢复全局开关并保留其它设置。
+        data.settings.hotkeys.globalEnabled = true;
+        this.writeJson(file, data);
+        this.log.info('原始配置没有 hotkeys 但当前含其它快捷键设置，已恢复全局快捷键并保留其它键');
+      }
     } else {
       data.settings.hotkeys.globalEnabled = true;
       this.writeJson(file, data);

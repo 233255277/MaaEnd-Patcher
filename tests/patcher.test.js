@@ -1222,6 +1222,45 @@ test('revert-local-hotkey 修复“先备份再找备份”导致撤不掉的缺
   assert.equal(cfg2.settings.theme, 'light');
 });
 
+test('缺 hotkeys 备份 + 后来 MXU 原生写入带 screenshot 的仅前台模式：不误删原生快捷键', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile, { settings: { theme: 'dark', preActionConnectDelaySec: 12 } });
+  assert.equal(runCli([root, '--connect-delay=10'], { logger: makeLogger() }), 0);
+
+  // 模拟 MXU/用户后来写入原生仅前台模式及自定义截图键；此前只有 connect-delay 的无 hotkeys 备份。
+  const cfg = readJson(configFile);
+  cfg.settings.hotkeys = { globalEnabled: false, screenshot: 'F8' };
+  writeJson(configFile, cfg);
+
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  let after = readJson(configFile);
+  assert.equal(after.settings.preActionConnectDelaySec, 12);
+  assert.equal(after.settings.theme, 'dark');
+  assert.deepEqual(after.settings.hotkeys, { globalEnabled: false, screenshot: 'F8' }, 'restore-all 不应误删原生快捷键');
+
+  // 显式撤销快捷键时，原始无 hotkeys 但当前含其它键：只恢复全局开关并保留其它键。
+  assert.equal(runCli([root, '--revert-local-hotkey'], { logger: makeLogger() }), 0);
+  after = readJson(configFile);
+  assert.deepEqual(after.settings.hotkeys, { globalEnabled: true, screenshot: 'F8' });
+});
+
+test('版本元数据丢失时版本还原优先最早同 base 备份，避免旧 base 降级', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(runCli([root, '--version-status=stable'], { logger: makeLogger() }), 0);
+  assert.equal(runCli([root, '--version-status=beta'], { logger: makeLogger() }), 0);
+  assert.equal(runCli([root, '--version-status=debug'], { logger: makeLogger() }), 0);
+  const backupDir = path.join(root, 'cache', 'maaend-patcher-backup');
+  // 构造一个更早的旧 base 备份，不能因为“最早”就把 v3.6 降级到 v3.5。
+  fs.writeFileSync(path.join(backupDir, '1-interface.json'), JSON.stringify({ name: 'MaaEnd', version: 'v3.5.0', import: [] }));
+  fs.rmSync(path.join(root, 'cache', 'maaend-patcher-version.json'), { force: true });
+
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
+});
+
 test('旧版制作已在原生版本存在时跳过，不产生重复任务', (t) => {
   const root = createReleaseFixture();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

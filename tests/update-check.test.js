@@ -335,6 +335,15 @@ test('getOriginalVersion 官方非 beta/rc 预发布版与指纹失效的 meta �
   assert.equal(getOriginalVersion(customRoot), 'v3.6.0');
 });
 
+test('getOriginalVersion 调试版 meta 缺失时取最早同 base 备份（与 restore-all 一致）', (t) => {
+  const root = makeTempDir(t);
+  // stable → beta → debug 的备份顺序：原始 stable 最早，随后是中间 beta。
+  writeBackup(root, '1000', { version: 'v3.6.0' });
+  writeBackup(root, '1500', { version: 'v3.6.0-beta.1' });
+  writeInterface(root, { version: 'v3.6.0-custom.3' });
+  assert.equal(getOriginalVersion(root), 'v3.6.0');
+});
+
 test('getOriginalVersion 官方升级后旧备份与旧状态记录不会把当前版本误报成旧 beta', (t) => {
   const root = makeTempDir(t);
   writeBackup(root, '1000', { version: 'v3.6.0-beta.3' });

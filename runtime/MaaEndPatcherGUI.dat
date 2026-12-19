@@ -515,6 +515,7 @@ function Get-VersionStatusLabel {
     return '调试版'
 }
 
+
 function Find-InterfacePath {
     param([string]$Root)
     if (-not (Test-DirectoryPath $Root)) { return $null }
@@ -548,6 +549,7 @@ function Test-ImportContains {
     }
     return $false
 }
+
 
 function Get-PatchStatus {
     param([string]$Root)
@@ -583,16 +585,32 @@ function Get-PatchStatus {
     $intf = if ($interfacePath) { Get-JsonFile $interfacePath } else { $null }
     if ($intf -and $intf.version) {
         $status.Version = [string]$intf.version
-        $v = $status.Version -replace '^v',''
-        if ($v -match '^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?') {
-            $pre = $Matches[2]
-            if ($pre -and ($pre -notmatch '(^|[.])beta([.]|$)|(^|[.])rc([.]|$)')) {
-                $status.AutoUpdate = '已禁用（非强制）'
-            } else {
-                $status.AutoUpdate = '未禁用（仍会自动更新）'
-            }
-        } else {
+        # 自动更新标签（与 MXU/核心 isAutoUpdateDisabled 对齐，但区分“工具禁用”与“官方预发布”）：
+        # - DEBUG_VERSION 或以 -custom.N 结尾（含 preview 上带 -custom.N）：本工具调试态 → '已禁用（非强制）'；
+        # - 正式版 / beta / rc：'未禁用（仍会自动更新）'；
+        # - 其它官方预发布（preview/alpha/nightly 等，且无 -custom.N）：MXU 本就不自动更新，但不是本工具改的
+        #   → '官方预发布（不自动更新）'（不以“已禁用”开头，不计入 PartialApplied / 一键还原 hasApplied）；
+        # - 无法识别：'未知'。
+        # 说明：这段逻辑刻意内联在 Get-PatchStatus 内（不外调新 helper），以便只提取 Get-PatchStatus 的外部 AST 测试继续工作。
+        $versionText = ([string]$status.Version).Trim()
+        $versionForStatus = $versionText -replace '^[vV]', ''
+        $versionMatch = [regex]::Match($versionForStatus, '^(\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$')
+        if ($versionText -eq 'DEBUG_VERSION' -or $versionText -match '-custom\.\d+$') {
+            $status.AutoUpdate = '已禁用（非强制）'
+        } elseif (-not $versionMatch.Success) {
             $status.AutoUpdate = '未知'
+        } elseif (-not $versionMatch.Groups[2].Success) {
+            $status.AutoUpdate = '未禁用（仍会自动更新）'
+        } else {
+            $autoUpdateUpdateable = $false
+            foreach ($autoUpdateTag in @(([string]$versionMatch.Groups[2].Value) -split '\.')) {
+                if ($autoUpdateTag -ieq 'beta' -or $autoUpdateTag -ieq 'rc') { $autoUpdateUpdateable = $true; break }
+            }
+            if ($autoUpdateUpdateable) {
+                $status.AutoUpdate = '未禁用（仍会自动更新）'
+            } else {
+                $status.AutoUpdate = '官方预发布（不自动更新）'
+            }
         }
     }
 
@@ -664,12 +682,27 @@ function Get-PatchStatus {
     if ($cfg -and $cfg.settings -and $cfg.settings.hotkeys) {
         if ($cfg.settings.hotkeys.globalEnabled -eq $false) {
             # 区分“MaaEnd 原生仅前台”和“本工具曾经应用过快捷键补丁”：
-            # 只有存在原始 globalEnabled 不为 false 的备份时，才视为本工具应用过。
+            # 1) 备份明确含 hotkeys 且 globalEnabled 不为 false → 本工具改过（即使当前还有 screenshot 等其它键）；
+            # 2) 备份缺 settings/hotkeys（例如先做 connect-delay 的备份）时，只有当前 hotkeys 仍是工具创建的最小形状
+            #    （仅 globalEnabled:false 一个键）才可视为本工具应用过；若当前还带 screenshot 等 MXU 原生键，不能仅凭缺-hotkeys 备份误判。
             $hotkeyPatched = $false
+            # 当前 hotkeys 是否为本工具创建的最小形状：仅含 globalEnabled:false 一个键（没有 screenshot 等 MXU 原生键）。
+            $currentHotkeysToolShape = $false
+            $currentHotkeyProps = @($cfg.settings.hotkeys.PSObject.Properties)
+            if ($currentHotkeyProps.Count -eq 1 -and $currentHotkeyProps[0].Name -ieq 'globalEnabled' -and $currentHotkeyProps[0].Value -eq $false) {
+                $currentHotkeysToolShape = $true
+            }
             foreach ($backupFile in $cfgBackups) {
                 $backupCfg = Get-JsonFile $backupFile.FullName
                 if (-not $backupCfg) { continue }
-                if (-not $backupCfg.settings -or -not $backupCfg.settings.hotkeys -or $backupCfg.settings.hotkeys.globalEnabled -ne $false) {
+                $backupHotkeys = $null
+                if ($backupCfg.settings) { $backupHotkeys = $backupCfg.settings.hotkeys }
+                if ($backupHotkeys) {
+                    if ($backupHotkeys.globalEnabled -ne $false) {
+                        $hotkeyPatched = $true
+                        break
+                    }
+                } elseif ($currentHotkeysToolShape) {
                     $hotkeyPatched = $true
                     break
                 }

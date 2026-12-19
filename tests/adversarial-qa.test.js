@@ -41,7 +41,6 @@ const { runCli, Patcher } = patcherModule;
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const GUI_DAT = path.join(PROJECT_ROOT, 'runtime', 'MaaEndPatcherGUI.dat');
 const IS_WIN = process.platform === 'win32';
-const TOOL_VERSION = 'v0.2.4 工作区';
 
 // ---------------------------------------------------------------------------
 // 基础辅助
@@ -1243,8 +1242,8 @@ test('损坏 config 容错：--connect-delay 与 --restore-all 返回 1、不改
 //    MXU 正常写 JSON 数字，不构成现实路径；手工改配置者需知悉。
 // 6) 并发运行多个 patch CLI 进程修改同一真安装目录不在支持范围（GUI 串行调用）；备份上限只在单进程
 //    串行路径下验证。建议用户不要在 GUI 操作期间同时用 CLI 写同一目录。
-// 7) 版本 meta 损坏/丢失且期间官方又更新过 interface 时，revertInterface 的兜底只能按“最早非禁用备份”
-//    推断原始版本，无法判断该备份是否属于旧 base；正常路径（meta 完整或指纹可校验）不受影响。
-// 8) update-check 的 getOriginalVersion 不读取/校验 officialFingerprint：官方若发布非 beta/rc 的预发布
-//    版本（如 v3.6.0-preview.1，MXU 视为调试版），核心 restore-all 已会保留 preview 版本，但 update-check
-//    仍会按旧 meta/备份报告原始版本为 beta.3（已实测）。官方惯例 beta/rc 下不触发，记录为残余风险。
+// 7) 版本 meta 损坏/丢失且期间官方又更新过 interface 时，无法判断备份是否属于当前官方内容；
+//    v0.2.6 起 revertInterface/update-check 的兜底均优先“最早同 base 非禁用备份”，
+//    仍无法区分官方同 base 小版本更新；正常路径（meta 完整或指纹可校验）不受影响。
+// 8) update-check 的 getOriginalVersion 已在 v0.2.5/v0.2.6 接入 officialFingerprint，官方非 beta/rc
+//    预发布版直接作为当前版本，并与 restore-all 对齐为“最早同 base 非禁用备份”；此处保留说明防回归。

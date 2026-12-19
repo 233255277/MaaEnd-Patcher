@@ -81,6 +81,15 @@ if ($stopText.IndexOf('无法读取其路径') -lt 0 -or $stopText.IndexOf('已�
 if ($stopText.IndexOf("'进程占用'") -lt 0) { throw 'Stop-MaaEndProcess must prompt the user about unreadable-path processes' }
 if ($stopText -match '\$_\.Path\s+-and') { throw 'Stop-MaaEndProcess must not silently filter processes on missing Path' }
 
+# v0.2.6（R-02/R-03）：缺 hotkeys 备份判定需看当前 hotkeys 是否工具最小形状；官方预发布需独立标签（不以“已禁用”开头）。
+# 说明：这两段逻辑内联在 Get-PatchStatus 内、不新增 helper（外部 AST 测试只提取既有函数列表）；下面先做静态检查，再有行为测试。
+$patchStatusText = $patchStatusFn.Extent.Text
+if ($patchStatusText.IndexOf('官方预发布（不自动更新）') -lt 0) { throw 'Get-PatchStatus is missing the official-preview AutoUpdate label' }
+if ($patchStatusText.IndexOf('-custom\.\d+$') -lt 0) { throw 'Get-PatchStatus must treat only the -custom.N suffix as tool debug state' }
+if ($patchStatusText.IndexOf("'DEBUG_VERSION'") -lt 0) { throw 'Get-PatchStatus must treat DEBUG_VERSION as tool debug state' }
+if ($patchStatusText.IndexOf('PSObject.Properties') -lt 0) { throw 'Get-PatchStatus must inspect the current hotkeys shape for missing-hotkeys backups' }
+if ($patchStatusText.IndexOf('currentHotkeysToolShape') -lt 0) { throw 'Get-PatchStatus must gate missing-hotkeys backups on the current tool-only hotkeys shape' }
+
 $names = @(
     'Normalize-RootPath', 'Get-PatcherSettingsPath', 'Read-PatcherSettings', 'Write-PatcherSettings',
     'Get-SavedRootInfo', 'Save-RootPath', 'Test-DirectoryPath', 'Test-FilePath', 'Find-InterfacePath',
@@ -641,11 +650,158 @@ try {
     if ((Get-ProcessPathOrEmpty -Process $throwingPath) -ne '') { throw 'Get-ProcessPathOrEmpty should return empty for unreadable Path (no throw)' }
     if ((Get-ProcessPathOrEmpty -Process $null) -ne '') { throw 'Get-ProcessPathOrEmpty should return empty for null process' }
 
+    # ===== R-02：缺 hotkeys 的备份只有在当前 hotkeys 是工具最小形状时才算“仅前台（已应用）” =====
+    # (a) 反例：先 connect-delay 产生缺 hotkeys 的备份，后 MXU 原生写入 globalEnabled:false + screenshot → 不得误判已应用。
+    $hotkeyNativeRoot = Join-Path $tmp 'MaaEndHotkeyNativeWithMissingBackup'
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyNativeRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyNativeRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $hotkeyNativeRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyNativeRoot 'cache\maaend-patcher-backup\1700000000000-mxu-MaaEnd.json'), '{"settings":{"theme":"dark"}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyNativeRoot 'config\mxu-MaaEnd.json'), '{"settings":{"theme":"dark","hotkeys":{"globalEnabled":false,"screenshot":"F8"}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $hotkeyNativeRoot
+    if ($s.LocalHotkey -eq '仅前台（已应用）') { throw 'R-02: missing-hotkeys backup + current hotkeys with extra key must NOT be judged applied' }
+    if ($s.LocalHotkey -ne '仅前台（原生默认）') { throw "R-02: expected 仅前台（原生默认）, got $($s.LocalHotkey)" }
+    if ($s.Patched -or $s.PartialApplied) { throw 'R-02: MXU-native hotkeys with screenshot must not make Patched/PartialApplied true' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：尚未应用') { throw 'R-02: summary should stay 尚未应用 for MXU-native hotkeys' }
+    if (Test-HasAppliedPatch -Status $s) { throw 'R-02: one-click hasApplied must not trigger for MXU-native hotkeys' }
+
+    # (b) 备份缺 hotkeys + 当前 hotkeys 仅为工具最小形状 {globalEnabled:false} → 仍判已应用（部分功能）。
+    $hotkeyToolShapeRoot = Join-Path $tmp 'MaaEndHotkeyToolShapeWithMissingBackup'
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyToolShapeRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyToolShapeRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $hotkeyToolShapeRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyToolShapeRoot 'cache\maaend-patcher-backup\1700000000000-mxu-MaaEnd.json'), '{"settings":{"theme":"dark"}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyToolShapeRoot 'config\mxu-MaaEnd.json'), '{"settings":{"theme":"dark","hotkeys":{"globalEnabled":false}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $hotkeyToolShapeRoot
+    if ($s.LocalHotkey -ne '仅前台（已应用）') { throw "R-02 tool shape: expected 仅前台（已应用）, got $($s.LocalHotkey)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'R-02 tool shape: should be PartialApplied but not Patched' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已应用（部分功能）') { throw 'R-02 tool shape: summary should be 已应用（部分功能）' }
+    if (-not (Test-HasAppliedPatch -Status $s)) { throw 'R-02 tool shape: one-click hasApplied should be true' }
+
+    # (c) 备份明确含 hotkeys 且 globalEnabled!==false → 仍算已应用（当前即使带 screenshot 等其它键）。
+    $hotkeyExplicitRoot = Join-Path $tmp 'MaaEndHotkeyExplicitBackup'
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyExplicitRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyExplicitRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $hotkeyExplicitRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyExplicitRoot 'cache\maaend-patcher-backup\1700000000000-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true,"screenshot":"F8"}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyExplicitRoot 'config\mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":false,"screenshot":"F8"}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $hotkeyExplicitRoot
+    if ($s.LocalHotkey -ne '仅前台（已应用）') { throw "R-02 explicit backup: expected 仅前台（已应用）, got $($s.LocalHotkey)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'R-02 explicit backup: should be PartialApplied but not Patched' }
+    if (-not (Test-HasAppliedPatch -Status $s)) { throw 'R-02 explicit backup: one-click hasApplied should be true' }
+
+    # (d) 备份明确含 hotkeys 但 globalEnabled:false → 不算已应用（即便当前只有 globalEnabled:false）。
+    $hotkeyExplicitFalseRoot = Join-Path $tmp 'MaaEndHotkeyExplicitFalseBackup'
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyExplicitFalseRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $hotkeyExplicitFalseRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $hotkeyExplicitFalseRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyExplicitFalseRoot 'cache\maaend-patcher-backup\1700000000000-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":false}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $hotkeyExplicitFalseRoot 'config\mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":false}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $hotkeyExplicitFalseRoot
+    if ($s.LocalHotkey -ne '仅前台（原生默认）') { throw "R-02 explicit false backup: expected 仅前台（原生默认）, got $($s.LocalHotkey)" }
+    if ($s.PartialApplied -or (Test-HasAppliedPatch -Status $s)) { throw 'R-02 explicit false backup: must not count as applied' }
+
+
+    # ===== R-03：官方预发布（preview/alpha/nightly，无 -custom.N）不判成工具禁用 =====
+    # 版本 → AutoUpdate 标签（通过 Get-PatchStatus 端到端验证，不依赖额外 helper）。
+    $autoUpdateCases = [ordered]@{
+        'v3.6.0-preview.1'          = '官方预发布（不自动更新）'
+        'v3.6.0-alpha.1'            = '官方预发布（不自动更新）'
+        'v3.6.0-nightly'            = '官方预发布（不自动更新）'
+        'v3.6.0-preview.1-custom.2' = '已禁用（非强制）'
+        'v3.6.0-custom.3'           = '已禁用（非强制）'
+        'DEBUG_VERSION'             = '已禁用（非强制）'
+        'v3.6.0-beta.3'             = '未禁用（仍会自动更新）'
+        'v3.6.0-rc.1'               = '未禁用（仍会自动更新）'
+        'v3.6.0'                    = '未禁用（仍会自动更新）'
+        'garbage'                   = '未知'
+    }
+    $autoUpdateCaseIndex = 0
+    foreach ($caseVersion in $autoUpdateCases.Keys) {
+        $caseRoot = Join-Path $tmp ('MaaEndAutoUpdateCase-' + $autoUpdateCaseIndex)
+        New-Item -ItemType Directory -Path $caseRoot -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $caseRoot 'interface.json'), ('{"name":"MaaEnd","version":"' + $caseVersion + '"}'), $utf8NoBom)
+        $caseStatus = Get-PatchStatus -Root $caseRoot
+        if ($caseStatus.AutoUpdate -ne $autoUpdateCases[$caseVersion]) { throw "R-03 label case ${caseVersion}: expected $($autoUpdateCases[$caseVersion]), got $($caseStatus.AutoUpdate)" }
+        $autoUpdateCaseIndex++
+    }
+    if ('官方预发布（不自动更新）' -like '已禁用*') { throw 'R-03: official-preview label must not start with 已禁用' }
+
+    # (1) fresh preview：AutoUpdate 独立标签，Patched/PartialApplied=false，摘要尚未应用，一键还原不触发。
+    $previewFresh = Join-Path $tmp 'MaaEndPreviewFresh'
+    New-Item -ItemType Directory -Path $previewFresh -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $previewFresh 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-preview.1"}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $previewFresh
+    if ($s.Version -ne 'v3.6.0-preview.1') { throw "R-03 fresh preview: version not read: $($s.Version)" }
+    if ($s.AutoUpdate -ne '官方预发布（不自动更新）') { throw "R-03 fresh preview: AutoUpdate wrong: $($s.AutoUpdate)" }
+    if ($s.AutoUpdate -like '已禁用*') { throw 'R-03 fresh preview: AutoUpdate must not start with 已禁用' }
+    if ($s.Patched -or $s.PartialApplied) { throw 'R-03 fresh preview: must be neither Patched nor PartialApplied' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：尚未应用') { throw 'R-03 fresh preview: summary should be 尚未应用' }
+    if (Test-HasAppliedPatch -Status $s) { throw 'R-03 fresh preview: one-click hasApplied must be false' }
+
+    # alpha / nightly fresh 同样按官方预发布处理。
+    foreach ($pv in @('v3.6.0-alpha.1', 'v3.6.0-nightly')) {
+        $pvRoot = Join-Path $tmp ('MaaEndPreview-' + ($pv -replace '[^0-9A-Za-z]', '_'))
+        New-Item -ItemType Directory -Path $pvRoot -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $pvRoot 'interface.json'), ('{"name":"MaaEnd","version":"' + $pv + '"}'), $utf8NoBom)
+        $pvStatus = Get-PatchStatus -Root $pvRoot
+        if ($pvStatus.AutoUpdate -ne '官方预发布（不自动更新）') { throw "R-03 ${pv}: AutoUpdate wrong: $($pvStatus.AutoUpdate)" }
+        if ($pvStatus.Patched -or $pvStatus.PartialApplied -or (Test-HasAppliedPatch -Status $pvStatus)) { throw "R-03 ${pv}: fresh official prerelease must not count as applied" }
+    }
+
+    # (2) preview 上真实应用 teleport+nodes → Patched=true（版本可识别）→ 已是最新；AutoUpdate 仍为官方预发布标签。
+    $previewApplied = Join-Path $tmp 'MaaEndPreviewApplied'
+    New-Item -ItemType Directory -Path (Join-Path $previewApplied 'tasks') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $previewApplied 'resource\pipeline') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $previewApplied 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-preview.1"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $previewApplied 'tasks\ItemTransfer.json'), '{"task":[{"option":["AutoTeleport"]}]}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $previewApplied 'resource\pipeline\nodes.json'), '{"ItemTransfer":{"next":["ItemTransferInBackpack"]}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $previewApplied
+    if ($s.AutoUpdate -ne '官方预发布（不自动更新）') { throw "R-03 preview applied: AutoUpdate changed: $($s.AutoUpdate)" }
+    if (-not $s.Patched -or -not $s.PartialApplied) { throw "R-03 preview applied: teleport+nodes should make Patched=true (AutoUpdate=$($s.AutoUpdate))" }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已是最新') { throw 'R-03 preview applied: summary should be 已是最新 (real patches)' }
+    if (-not (Test-HasAppliedPatch -Status $s)) { throw 'R-03 preview applied: hasApplied should be true via real patches' }
+
+    # (3) preview 上仅 launch-order → 真实补丁决定摘要为“已应用（部分功能）”，不是 AutoUpdate 误触发。
+    $previewPartial = Join-Path $tmp 'MaaEndPreviewLaunchOnly'
+    $previewPartialAssets = Join-Path $previewPartial 'assets'
+    New-Item -ItemType Directory -Path (Join-Path $previewPartialAssets 'tasks') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $previewPartialAssets 'resource') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $previewPartialAssets 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-preview.1","import":["tasks/MaaEndPatcherLaunchTasks.json"]}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $previewPartialAssets 'tasks\MaaEndPatcherLaunchTasks.json'), '{}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $previewPartialAssets 'resource\MaaEndPatcherLaunchTask.ps1'), '# stub', $utf8NoBom)
+    $s = Get-PatchStatus -Root $previewPartial
+    if ($s.AutoUpdate -ne '官方预发布（不自动更新）') { throw 'R-03 preview launch-only: AutoUpdate wrong' }
+    if ($s.LaunchTasks -ne '已启用') { throw "R-03 preview launch-only: LaunchTasks should be 已启用, got $($s.LaunchTasks)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'R-03 preview launch-only: should be PartialApplied (LaunchTasks) but not Patched' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已应用（部分功能）') { throw 'R-03 preview launch-only: summary should be 已应用（部分功能）' }
+
+    # (4) preview 带 -custom.N → 工具调试态：AutoUpdate=已禁用（非强制）→ PartialApplied；无真实补丁时 Patched=false。
+    $previewCustomRoot = Join-Path $tmp 'MaaEndPreviewCustom'
+    New-Item -ItemType Directory -Path $previewCustomRoot -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $previewCustomRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-preview.1-custom.2"}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $previewCustomRoot
+    if ($s.AutoUpdate -ne '已禁用（非强制）') { throw "R-03 preview-custom: AutoUpdate should be 已禁用（非强制）, got $($s.AutoUpdate)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'R-03 preview-custom: tool debug state should make PartialApplied true but not Patched' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已应用（部分功能）') { throw 'R-03 preview-custom: summary should be 已应用（部分功能）' }
+    if (-not (Test-HasAppliedPatch -Status $s)) { throw 'R-03 preview-custom: tool debug state should make hasApplied true' }
+
+    # (5) DEBUG_VERSION（工具调试态）→ AutoUpdate=已禁用（非强制）→ PartialApplied；无真实补丁时 Patched=false。
+    $debugVersionRoot = Join-Path $tmp 'MaaEndDebugVersion'
+    New-Item -ItemType Directory -Path $debugVersionRoot -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $debugVersionRoot 'interface.json'), '{"name":"MaaEnd","version":"DEBUG_VERSION"}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $debugVersionRoot
+    if ($s.AutoUpdate -ne '已禁用（非强制）') { throw "R-03 DEBUG_VERSION: AutoUpdate wrong: $($s.AutoUpdate)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'R-03 DEBUG_VERSION: should be PartialApplied (tool state) but not Patched' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已应用（部分功能）') { throw 'R-03 DEBUG_VERSION: summary should be 已应用（部分功能）' }
+    if (-not (Test-HasAppliedPatch -Status $s)) { throw 'R-03 DEBUG_VERSION: hasApplied should be true' }
+
     Write-Output '[OK] GUI settings: lastRoot round-trip and official-compatible CDK storage'
     Write-Output '[OK] GUI settings: per-root cache-block persistence (auto/manual, restart, multi-root, save failures)'
     Write-Output '[OK] GUI settings: assets/config status, actual cfg basename hotkey backup, CDK tooltip/dead-code checks'
     Write-Output '[OK] GUI settings: three-level patch summary (Patched / PartialApplied / not applied) and Start-MaaEndApp stop-before-sync'
     Write-Output '[OK] GUI settings: N-01 mixed config priority, N-02 ConnectDelayApplied/one-click, N-05 dead branch, unreadable-path process guard'
+    Write-Output '[OK] GUI settings: R-02 missing-hotkeys backup boundary, R-03 official preview auto-update label'
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }
     if ($null -eq $originalAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $originalAppData }
