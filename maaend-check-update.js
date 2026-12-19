@@ -786,6 +786,12 @@ function extractCdkForRedaction(argv) {
   return cdk;
 }
 
+function redactCdkTokens(text) {
+  return String(text)
+    .replace(/(--?cdk)\s*[:=]\s*([^\s"',;]+)/gi, '$1:***')
+    .replace(/(--?cdk)([A-Za-z0-9_\-.]{4,})/gi, '$1:***');
+}
+
 async function main(argv = process.argv.slice(2)) {
   let cdkForRedaction = '';
   try {
@@ -801,7 +807,7 @@ async function main(argv = process.argv.slice(2)) {
     // 成功时 stdout 只能出现这一份 JSON，GUI 会直接 ConvertFrom-Json。
     console.log(JSON.stringify(result, null, 2));
   } catch (err) {
-    throw new Error(redactSecret(formatError(err), cdkForRedaction));
+    throw new Error(redactCdkTokens(redactSecret(formatError(err), cdkForRedaction)));
   }
 }
 

@@ -87,8 +87,8 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
 ## 测试
 
 - `tests\run-tests.cmd`：非交互自动化测试（patcher、locale/i18n、update-check、GUI 设置与隔离缓存 ACL/junction 测试；缓存 ACL 段需要管理员权限，否则明确 SKIP）。
-- `tests\run-gui-e2e.cmd`：真实 GUI 端到端回归，4 个场景约 483 项断言（需要交互式桌面；使用临时 fixture、临时 LOCALAPPDATA 与临时工具副本，不触碰真实 MaaEnd 安装；覆盖 UIA 操作、应用、一键还原、重启记忆目录、单实例、assets/config 布局、仅启动任务的部分功能摘要，以及点击「启动 MaaEnd」前停止旧进程）。
-- 构建发布包：`tools\build-release.ps1 -Version v0.2.3`（重新编译无控制台启动器、运行非交互测试并生成带版本号的 zip）。
+- `tests\run-gui-e2e.cmd`：真实 GUI 端到端回归，5 个场景约 595 项断言（需要交互式桌面；使用临时 fixture、临时 LOCALAPPDATA 与临时工具副本，不触碰真实 MaaEnd 安装；覆盖 UIA 操作、应用、一键还原、重启记忆目录、单实例、assets/config 与混合配置布局、仅启动任务/仅连接等待的部分功能摘要，以及点击「启动 MaaEnd」前停止旧进程）。
+- 构建发布包：`tools\build-release.ps1 -Version v0.2.4`（重新编译无控制台启动器、运行非交互测试并生成带版本号的 zip）。
 - 补丁状态摘要：核心补丁全部就绪显示「已是最新」；只应用了部分可选功能（启动任务、旧版制作、滑索、快捷键、自动更新调试版、本工具修改过的连接等待等）显示「已应用（部分功能）」；均未应用显示「尚未应用」。
 
 ## 依赖

@@ -534,6 +534,17 @@ test('CLI --help/-h//? 返回用法且不请求网络；入口级参数错误也
     assert.match(typoResult.stderr, /未知参数/);
     assert.ok(!typoResult.stderr.includes(secret), `拼写错误参数不得回显 CDK: ${typoArgs[0]}`);
   }
+  for (const embeddedArg of [
+    '--bad=--cdk:' + secret,
+    '--bad=-cdk=' + secret,
+    '--bad=--cdk' + secret,
+  ]) {
+    const embeddedResult = stub.runCli([embeddedArg]);
+    assert.equal(embeddedResult.status, 1, embeddedArg);
+    assert.equal(embeddedResult.stdout, '');
+    assert.match(embeddedResult.stderr, /未知参数/);
+    assert.ok(!embeddedResult.stderr.includes(secret), `未知参数值内嵌 CDK 也不得回显: ${embeddedArg}`);
+  }
   assert.deepEqual(stub.calls(), []);
 });
 

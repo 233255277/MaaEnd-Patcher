@@ -9,12 +9,14 @@
     操作真实控件（文本框 ValuePattern、复选框 TogglePattern、下拉框 SelectionItemPattern），
     点击“应用补丁”与“一键还原”，校验界面状态标签、真实文件与生成物，最后关闭并重启验证
      remembered lastRoot 与干净状态，同时验证同一 LOCALAPPDATA 的单实例提示。
-    一次运行依次执行 4 个真实 GUI 场景：
+    一次运行依次执行 5 个真实 GUI 场景：
       1) 主场景（release 根布局）：全量功能（版本调试版/快捷键/滑索/库存转移/任务链启动/等待 10）、
          应用→断言→一键还原→断言→关闭→重启记住目录且干净→单实例提示→再次关闭；
-      2) 扩展场景 A / assets-config（F-02 回归）：assets/interface.json + assets/config/mxu-MaaEnd.json，
-         初始识别连接等待 12 秒（输入框 enabled）与快捷键“全局”；UIA 改等待 10 + 勾选快捷键并应用，
-         断言 assets/config 写入且校验通过、摘要为“已应用（部分功能）”，一键还原后全部恢复；
+      2) 扩展场景 A / assets-config（F-02 回归 + N-01 混合配置）：assets/interface.json +
+         assets/config/mxu-MaaEnd.json（真配置 delay=12/theme=dark）同时放 root/config/mxu.json
+         decoy（delay=7/theme=decoy）；初始识别连接等待 12 秒（非 decoy 的 7 秒、输入框 enabled）与
+         快捷键“全局”；UIA 改等待 10 + 勾选快捷键并应用，断言 assets/config 写入且校验通过、
+         root decoy 字节/语义保持 7 不变（只改 assets）、摘要为“已应用（部分功能）”，一键还原后两者恢复；
       3) 扩展场景 B / partial（仅 launch-order 部分功能摘要）：仅勾选“解除启动游戏置顶限制”
          （不改版本、不勾其它功能），应用后 Patched=false/PartialApplied=true →
          “补丁状态：已应用（部分功能）”，还原后回到“尚未应用”，生成任务/节点/导入被清理；
@@ -23,6 +25,11 @@
          先启动旧 dummy，再点 GUI“启动 MaaEnd”，断言旧 PID 被结束、日志顺序（启动前检查→检测到旧进程→
          同步→正在启动 MaaEnd.exe）、新 dummy PID 不同且是带可见窗口的真实进程；只操作 fixture dummy，
          不碰真实安装；随后清理新 dummy 并关闭 GUI。
+      5) 扩展场景 D / delay-only（N-02 仅连接等待 12→10）：不改版本、不勾任何复选框，仅 UIA 改等待 10；
+         应用后 ConnectDelayApplied=true → 摘要“已应用（部分功能）”，config 写入 10 且最早备份保留 12、
+         无版本 meta/生成物；一键还原可触发确认并成功（hasApplied 由 ConnectDelayApplied 触发）；
+         还原后 config=12、摘要“尚未应用”。另在应用前验证：仅 MXU 原有 delay=12 且无备份时点一键还原
+         不弹确认框、走“没有发现需要还原…”信息提示且不改文件。
     不读取、不启动、不修改真实 MaaEnd 安装目录；只清理本脚本启动的 GUI 进程、fixture dummy 与自己的临时目录。
     本文件必须保持 UTF-8 BOM（Windows PowerShell 5.1 读取中文字面量所需）。
 
@@ -937,12 +944,14 @@ function Invoke-RestoreDialogFlow {
     Assert-Contains $r 'CLICKED|确定' '点击成功提示“确定”'
 }
 
-# 扩展场景 A：assets/interface.json + assets/config/mxu-MaaEnd.json 布局（覆盖 F-02 修复）。
-# 初始应识别 MxuConfigPresent（连接等待 12 秒、输入框 enabled、快捷键：全局非未知、摘要尚未应用）。
-# 真实 UIA 改等待 12→10 并勾选快捷键；应用后 assets/config 写入 10/false，日志无“补丁同步校验失败”，
-# 摘要按新规则为“已应用（部分功能）”（LocalHotkey 已应用，但 teleport/nodes 未就绪，Patched=false）。
+# 扩展场景 A：assets/interface.json + assets/config/mxu-MaaEnd.json 布局（覆盖 F-02 修复）
+# 叠加 N-01 混合配置：root/config/mxu.json（decoy：delay=7/theme=decoy）与 assets/config/mxu-MaaEnd.json
+# （真配置：delay=12/theme=dark）同时存在；按文件名跨目录优先级应选 assets 的 mxu-MaaEnd.json。
+# 初始应识别 MxuConfigPresent（连接等待 12 秒而非 decoy 的 7 秒、输入框 enabled、快捷键：全局非未知、摘要尚未应用）。
+# 真实 UIA 改等待 12→10 并勾选快捷键；应用后 assets/config 写入 10/false，root decoy 字节/语义保持 7 不变，
+# 日志无“补丁同步校验失败”；摘要按新规则为“已应用（部分功能）”（LocalHotkey 已应用，teleport/nodes 未就绪）。
 function Invoke-AssetsConfigScenario {
-    Write-Step '扩展场景 A：assets/config 布局（assets/interface.json + assets/config/mxu-MaaEnd.json）'
+    Write-Step '扩展场景 A：assets/config 布局 + N-01 混合配置（root/config/mxu.json decoy=7 vs assets/config/mxu-MaaEnd.json=12）'
     $base = Join-Path $script:TempBase 'assets'
     $root = Join-Path $base 'fixture\MaaEnd'
     $local = Join-Path $base 'local'
@@ -951,21 +960,39 @@ function Invoke-AssetsConfigScenario {
     New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
     $assetBase = Join-Path $root 'assets'
     Build-Fixture -Root $root -LocalDir $local -AssetBase $assetBase
+    # N-01 混合配置 decoy：root/config/mxu.json（旧式通用名，delay=7、theme=decoy）与
+    # assets/config/mxu-MaaEnd.json（真配置，delay=12、theme=dark）同时存在。
+    # 正确优先级（按名称跨目录，与 core getHotkeyConfigFile 一致）应选 assets 的 mxu-MaaEnd.json。
+    Write-JsonFile -Path (Join-Path $root 'config\mxu.json') -Value ([ordered]@{
+        settings  = [ordered]@{
+            preActionConnectDelaySec = 7
+            hotkeys                 = [ordered]@{ globalEnabled = $true; screenshot = 'F7' }
+            theme                   = 'decoy'
+        }
+        instances = @([ordered]@{ name = 'Decoy'; controllerName = 'Win32-Front' })
+    })
     $env:LOCALAPPDATA = $local
     $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
     Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
     $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
 
     $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
-    Assert-Equal $origFiles.Count 11 'assets 场景：fixture 含 11 个初始文件（assets/ 下 10 JSON + agent/go-service.exe）'
+    Assert-Equal $origFiles.Count 12 'assets 场景：fixture 含 12 个初始文件（assets/ 下 10 JSON + agent/go-service.exe + root/config/mxu.json decoy）'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'interface.json'))) 'assets 场景：根目录无 interface.json（确为 assets 布局）'
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'config'))) 'assets 场景：根目录无 config/（配置位于 assets/config）'
-    Assert-True (Test-Path -LiteralPath (Join-Path $root 'assets\config\mxu-MaaEnd.json') -PathType Leaf) 'assets 场景：fixture 配置位于 assets/config/mxu-MaaEnd.json'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'config\mxu-MaaEnd.json'))) 'assets 场景：根目录 config 下无 mxu-MaaEnd.json（真配置只在 assets/config）'
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'config\mxu.json') -PathType Leaf) 'assets 场景：root/config/mxu.json decoy 存在（混合配置 N-01）'
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'assets\config\mxu-MaaEnd.json') -PathType Leaf) 'assets 场景：真配置位于 assets/config/mxu-MaaEnd.json'
+    $decoyPath = Join-Path $root 'config\mxu.json'
+    $decoyHash = (Get-FileHash -LiteralPath $decoyPath -Algorithm SHA256).Hash
+    $decoy = Read-JsonFile $decoyPath
+    Assert-Equal ([int]$decoy.settings.preActionConnectDelaySec) 7 'assets 场景：root decoy 原值 delay=7（若被误选，界面会显示 7 秒）'
+    Assert-True (($decoy.settings.theme -eq 'decoy') -and ($decoy.settings.hotkeys.globalEnabled -eq $true) -and ($decoy.settings.hotkeys.screenshot -eq 'F7') -and ($decoy.instances[0].name -eq 'Decoy')) 'assets 场景：decoy 其余值（theme=decoy/global=true/screenshot=F7/instances Decoy）就绪'
     $zipPath = Join-Path $root 'assets\tasks\setting\Zipline.json'
     $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
     $strictRels = @(
         'assets\interface.json',
         'assets\config\mxu-MaaEnd.json',
+        'config\mxu.json',
         'assets\tasks\ItemTransfer.json',
         'assets\resource\pipeline\nodes.json',
         'assets\resource_adb\pipeline\nodes.json',
@@ -1018,6 +1045,8 @@ function Invoke-AssetsConfigScenario {
     }
     Assert-True (-not $dump.Contains('快捷键：未知')) 'assets 初始：快捷键状态不为“未知”（assets/config 已被读取）'
     Assert-True (-not $dump.Contains('连接前等待：-')) 'assets 初始：连接等待不为“-”（MxuConfigPresent=true）'
+    Assert-True (-not $dump.Contains('连接前等待：7 秒')) 'assets 初始：未被 root decoy 的 7 秒抢占（选中的是 assets/config/mxu-MaaEnd.json 的 12 秒）'
+    Assert-RawFileHash -Path $decoyPath -ExpectedHash $decoyHash -Message 'assets 初始：root decoy 文件字节未变'
     Assert-Contains $dump '已恢复上次使用的 MaaEnd 目录：' 'assets 场景：启动日志记录按临时 LOCALAPPDATA 恢复目录'
     Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 初始：fixture 文件未改动'
 
@@ -1077,13 +1106,18 @@ function Invoke-AssetsConfigScenario {
     Assert-Equal ([int]$cfg.settings.preActionConnectDelaySec) 10 'assets 应用后：assets/config/preActionConnectDelaySec = 10'
     Assert-True ($cfg.settings.hotkeys.globalEnabled -eq $false) 'assets 应用后：assets/config/hotkeys.globalEnabled = false'
     Assert-True (($cfg.settings.theme -eq 'dark') -and ($cfg.settings.hotkeys.screenshot -eq 'F8') -and (@($cfg.instances).Count -eq 1) -and ($cfg.instances[0].controllerName -eq 'CloudWeb')) 'assets 应用后：assets/config 其余字段（theme/screenshot/instances）保留'
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'config'))) 'assets 应用后：根目录未误建 config/（仍只用 assets/config）'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'config\mxu-MaaEnd.json'))) 'assets 应用后：根目录未生成/写入 mxu-MaaEnd.json（仍只用 assets/config）'
+    $rootConfigFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'config') -File | ForEach-Object { $_.Name })
+    Assert-SequenceEqual -Actual $rootConfigFiles -Expected @('mxu.json') -Message 'assets 应用后：root/config 仍只有 decoy mxu.json'
+    $decoyAfter = Read-JsonFile $decoyPath
+    Assert-True (([int]$decoyAfter.settings.preActionConnectDelaySec -eq 7) -and ($decoyAfter.settings.theme -eq 'decoy') -and ($decoyAfter.settings.hotkeys.globalEnabled -eq $true) -and ($decoyAfter.settings.hotkeys.screenshot -eq 'F7') -and ($decoyAfter.instances[0].name -eq 'Decoy')) 'assets 应用后：root decoy 值仍为 delay=7/theme=decoy/global=true/screenshot=F7/instances Decoy'
+    Assert-RawFileHash -Path $decoyPath -ExpectedHash $decoyHash -Message 'assets 应用后：root decoy 文件字节完全未变（只改 assets/config）'
     $intf = Read-JsonFile (Join-Path $root 'assets\interface.json')
     Assert-Equal ([string]$intf.version) 'v3.6.0-beta.3' 'assets 应用后：版本仍为 v3.6.0-beta.3（未改版本状态）'
     Assert-SequenceEqual -Actual @($intf.import) -Expected $script:OriginalImports -Message 'assets 应用后：interface.import 未变'
     $unchanged = @{}
     foreach ($k in @($snap.Keys)) { if ($k -ne 'assets\config\mxu-MaaEnd.json') { $unchanged[$k] = $snap[$k] } }
-    Assert-JsonSnapshot -Root $root -Snapshot $unchanged -Phase 'assets 应用后' -What '除 assets/config 外的 8 个 JSON 未改动'
+    Assert-JsonSnapshot -Root $root -Snapshot $unchanged -Phase 'assets 应用后' -What '除 assets/config 外的 9 个 JSON 未改动（含 root decoy）'
     Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message 'assets 应用后：Zipline.json 未改动（原 JSONC 字节一致）'
     Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 应用后：非缓存文件清单不变（无生成物）'
     $backupDir = Join-Path $root 'cache\maaend-patcher-backup'
@@ -1091,6 +1125,7 @@ function Invoke-AssetsConfigScenario {
     Assert-True ($backupFiles.Count -gt 0) 'assets 应用后：生成 assets/config 备份'
     $badBackup = @($backupFiles | Where-Object { -not $_.EndsWith('-mxu-MaaEnd.json') })
     Assert-True ($badBackup.Count -eq 0) 'assets 应用后：备份仅来自 assets/config（无 interface/nodes 备份）'
+    Assert-True (@($backupFiles | Where-Object { $_.EndsWith('-mxu.json') }).Count -eq 0) 'assets 应用后：没有对 root decoy mxu.json 做备份（说明从未写入它）'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache\maaend-patcher-version.json'))) 'assets 应用后：未创建版本记录 meta（未改版本）'
 
     $restoreWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1102,12 +1137,16 @@ function Invoke-AssetsConfigScenario {
     Update-StatusLabels -Dump $dump
     Assert-StatusLabels -Expected $assetsInitial -Phase 'assets 还原后'
     Assert-PermissionLabel -Phase 'assets 还原后'
+    Assert-True (-not $dump.Contains('连接前等待：7 秒')) 'assets 还原后：仍显示 12 秒而非 decoy 的 7 秒'
     Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) 'assets 还原后：连接等待输入框恢复 12 且 enabled'
     Assert-True ($state.Contains('STATE|CheckBox|快捷键仅 MaaEnd 前台生效|Off|')) 'assets 还原后：快捷键复选框 = Off'
     Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) 'assets 还原后：版本下拉 = 公测版'
-    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase 'assets 还原后' -What '9 个严格 JSON 全部恢复'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase 'assets 还原后' -What '10 个严格 JSON 全部恢复（含 root decoy 原样）'
     Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message 'assets 还原后：Zipline.json 字节一致'
-    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 还原后：非缓存文件清单与初始一致（11 个）'
+    Assert-RawFileHash -Path $decoyPath -ExpectedHash $decoyHash -Message 'assets 还原后：root decoy 文件字节仍与初始一致'
+    $decoyRestored = Read-JsonFile $decoyPath
+    Assert-True (([int]$decoyRestored.settings.preActionConnectDelaySec -eq 7) -and ($decoyRestored.settings.theme -eq 'decoy')) 'assets 还原后：root decoy 仍为 delay=7/theme=decoy'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 还原后：非缓存文件清单与初始一致（12 个）'
     Assert-GeneratedAndBackupState -Root $root -Phase 'assets 还原后' -GeneratedPaths @('assets\tasks\MaaEndPatcherLaunchTasks.json', 'assets\resource\MaaEndPatcherLaunchTask.ps1', 'assets\resource\MaaEndPatcherLaunchTask.vbs', 'cache\maaend-patcher-version.json') -ExpectedBackupSuffixes @('-mxu-MaaEnd.json')
     Assert-True ((-not $dump.Contains('[失败]')) -and (-not $dump.Contains('一键还原存在失败项'))) 'assets 还原后：还原日志无失败项'
 
@@ -1503,6 +1542,179 @@ function Invoke-StartStopScenario {
     }
 }
 
+# 扩展场景 D：仅连接等待 12→10（N-02 delay-only 摘要 + 一键还原可触发 + 还原）
+# - 初始仅 MXU 原有 delay=12 且无任何备份：点“一键还原”不应弹确认框/不应被误判为已应用（信息提示“没有发现需要还原…”）；
+# - 仅把等待改成 10（不勾任何复选框/不改版本）并应用：ConnectDelayApplied=true → 摘要“已应用（部分功能）”，
+#   config 写入 10、最早备份保留原始 12、无版本 meta/无生成物/其它 JSON 不变；
+# - 一键还原必须出现确认框（hasApplied 由 ConnectDelayApplied 触发）并成功；还原后 config=12、摘要“尚未应用”。
+function Invoke-DelayOnlyScenario {
+    Write-Step '扩展场景 D：仅把连接等待 12→10（N-02 delay-only 部分功能摘要）'
+    $base = Join-Path $script:TempBase 'delayonly'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    Build-Fixture -Root $root -LocalDir $local
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    $zipPath = Join-Path $root 'tasks\setting\Zipline.json'
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+    $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+    $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
+    $delayApplied = [ordered]@{
+        '版本'         = '版本：v3.6.0-beta.3'
+        '自动更新'     = '自动更新：未禁用（仍会自动更新）'
+        '库存转移'     = '库存转移：未恢复（强制传送）'
+        '库存转移流程' = '库存转移流程：未就绪'
+        '快捷键'       = '快捷键：全局'
+        '启动游戏任务' = '启动游戏任务：未启用'
+        '旧版制作兼容' = '旧版制作兼容：未启用'
+        '滑索隐藏选项' = '滑索隐藏选项：未解锁'
+        '连接前等待'   = '连接前等待：10 秒'
+        '补丁状态'     = '补丁状态：已应用（部分功能）'
+    }
+
+    $start = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+    $guiPid = $start.Proc.Id
+    [void]$script:TrackedPids.Add($guiPid)
+    Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) '仅连接等待场景：启动时出现“用户须知”并已点击确定'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '连接前等待：12 秒') -TimeoutMs 12000 -Message '仅连接等待场景初始状态加载'
+    $state = Get-MainState -GuiPid $guiPid
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '仅连接等待初始'
+    Assert-CleanUiState -StateText $state -Phase '仅连接等待初始'
+    $cfgInitial = Read-JsonFile (Join-Path $root 'config\mxu-MaaEnd.json')
+    Assert-Equal ([int]$cfgInitial.settings.preActionConnectDelaySec) 12 '仅连接等待初始：config 原值 delay=12 且无任何备份'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache'))) '仅连接等待初始：无 cache/备份（N-02：原有 delay=12 不应被当成本工具已应用）'
+
+    # N-02 修复点 1：纯配置 delay=12 且无备份时点“一键还原”不应弹确认框；应走“没有发现需要还原…”信息提示且不改文件。
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '一键还原') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|一键还原' '仅连接等待场景：应用前点击“一键还原”'
+    $noopDump = Wait-DialogDump -Title '一键还原' -GuiPid $guiPid -Needle '没有发现需要还原的本工具补丁或备份。' -TimeoutMs 8000
+    Assert-Contains $noopDump '没有发现需要还原的本工具补丁或备份。' '仅连接等待场景：无备份/无已应用功能时显示“没有发现需要还原…”（N-02：原有 delay=12 不被误判为已应用）'
+    Assert-True (-not $noopDump.Contains('将一键还原本工具添加的全部补丁')) '仅连接等待场景：未弹出“一键还原备份”确认框（hasApplied 未被裸 ConnectDelayConfigured 误触发）'
+    Assert-Contains $noopDump '确定' '仅连接等待场景：无操作提示提供确定按钮'
+    $r = Invoke-Driver -DriverArgs @('click', '一键还原', '确定') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|确定' '仅连接等待场景：关闭“没有发现需要还原…”提示'
+    $gone = Invoke-Driver -DriverArgs @('wait-gone', '一键还原', '5000') -GuiPid $guiPid
+    Assert-Contains $gone 'GONE|一键还原' '仅连接等待场景：提示框关闭'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('一键还原：没有发现需要还原的本工具补丁或备份。') -TimeoutMs 6000 -Message '仅连接等待场景：还原空操作后的主窗体状态'
+    Assert-Contains $dump '一键还原：没有发现需要还原的本工具补丁或备份。' '仅连接等待场景：日志记录“没有发现需要还原…”'
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '仅连接等待应用前还原空操作后'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache'))) '仅连接等待场景：还原空操作未创建备份/未改动 fixture'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '仅连接等待场景：还原空操作后文件清单不变（11 个）'
+
+    # 仅 UIA 修改连接等待 12→10，不勾任何复选框、不改版本
+    $r = Invoke-Driver -DriverArgs @('set-edit', $script:TitleMain, '12', '10') -GuiPid $guiPid
+    Write-Info ("set-edit: {0}" -f $r)
+    Assert-Contains $r 'SET_EDIT|ok|10|method=uia' '仅连接等待场景：UIA 把连接等待 12 → 10'
+    $state = Get-MainState -GuiPid $guiPid
+    foreach ($lbl in @('库存转移移除强制传送', '快捷键仅 MaaEnd 前台生效', '解除启动游戏置顶限制', '兼容旧版简易制作/批量制作', '解锁滑索「始终启用」隐藏选项')) {
+        Assert-True ($state.Contains('STATE|CheckBox|' + $lbl + '|Off|')) ("仅连接等待操作后：复选框 [{0}] 保持 Off" -f $lbl)
+    }
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) '仅连接等待操作后：版本下拉保持 公测版'
+    Assert-True ($state.Contains('STATE|Edit|10|enabled=True')) '仅连接等待操作后：连接等待输入框 = 10'
+
+    $applyWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '应用补丁') -GuiPid $guiPid
+    Write-Info ("apply click: {0}" -f $r)
+    Assert-Contains $r 'CLICKED|应用补丁' '仅连接等待场景：点击“应用补丁”'
+    $applyOk = $false
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($waitSw.ElapsedMilliseconds -lt ($ApplyTimeoutSec * 1000)) {
+        try {
+            $cfgNow = Read-JsonFile (Join-Path $root 'config\mxu-MaaEnd.json')
+            if ([int]$cfgNow.settings.preActionConnectDelaySec -eq 10) {
+                $dNow = Get-MainDump -GuiPid $guiPid
+                if ($dNow.Contains('补丁同步完成') -and $dNow.Contains('连接前等待：10 秒') -and $dNow.Contains('补丁状态：已应用（部分功能）')) { $applyOk = $true; break }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $applyOk) {
+        $cd = ''
+        try { $cd = Get-MainDump -GuiPid $guiPid } catch { }
+        throw ("仅连接等待场景：等待应用补丁完成超时`n最近日志（尾部）：`n{0}" -f (Get-DumpLogText -Dump $cd -TailLines 30))
+    }
+    Add-Pass '仅连接等待场景：应用补丁完成（仅 connect-delay 生效）'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '连接前等待：10 秒', '补丁状态：已应用（部分功能）', '补丁同步完成') -TimeoutMs 20000 -Message '仅连接等待场景应用后的标签与日志'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message '仅连接等待应用结束后按钮恢复可用'
+    $applyMs = [int]$applyWatch.ElapsedMilliseconds
+    Write-Info ("仅连接等待场景应用完成：{0} ms" -f $applyMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $delayApplied -Phase '仅连接等待应用后'
+    Assert-PermissionLabel -Phase '仅连接等待应用后'
+    foreach ($lbl in @('库存转移移除强制传送', '快捷键仅 MaaEnd 前台生效', '解除启动游戏置顶限制', '兼容旧版简易制作/批量制作', '解锁滑索「始终启用」隐藏选项')) {
+        Assert-True ($state.Contains('STATE|CheckBox|' + $lbl + '|Off|')) ("仅连接等待应用后：复选框 [{0}] 保持 Off" -f $lbl)
+    }
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) '仅连接等待应用后：版本下拉保持 公测版'
+    Assert-True ($state.Contains('STATE|Edit|10|enabled=True')) '仅连接等待应用后：连接等待输入框 = 10'
+    Assert-Contains $dump '正在执行补丁动作：--version-status=beta, --connect-delay=10, --unblock-files' '仅连接等待应用日志：动作仅版本状态(跳过)+connect-delay=10+unblock'
+    Assert-Contains $dump '版本状态已是「公测版」' '仅连接等待应用日志：版本状态已是公测版而跳过'
+    Assert-Contains $dump '已将 MXU 连接前稳定等待设为 10 秒' '仅连接等待应用日志：连接等待写入 10 秒'
+    Assert-Contains $dump '补丁同步完成。MaaEnd 进程已结束，下次启动时生效。' '仅连接等待应用日志：补丁同步完成'
+    Assert-True ((-not $dump.Contains('补丁同步校验失败')) -and (-not $dump.Contains('[失败]')) -and (-not $dump.Contains('备份失败'))) '仅连接等待应用日志无失败项'
+    $cfg = Read-JsonFile (Join-Path $root 'config\mxu-MaaEnd.json')
+    Assert-Equal ([int]$cfg.settings.preActionConnectDelaySec) 10 '仅连接等待应用后：config delay = 10'
+    Assert-True ($cfg.settings.hotkeys.globalEnabled -eq $true) '仅连接等待应用后：config globalEnabled 保持 true（未勾选快捷键）'
+    Assert-True (($cfg.settings.theme -eq 'dark') -and ($cfg.settings.hotkeys.screenshot -eq 'F8') -and (@($cfg.instances).Count -eq 1) -and ($cfg.instances[0].controllerName -eq 'CloudWeb')) '仅连接等待应用后：config 其余字段（theme/screenshot/instances）保留'
+    $intf = Read-JsonFile (Join-Path $root 'interface.json')
+    Assert-Equal ([string]$intf.version) 'v3.6.0-beta.3' '仅连接等待应用后：版本仍为 v3.6.0-beta.3（未改版本）'
+    Assert-SequenceEqual -Actual @($intf.import) -Expected $script:OriginalImports -Message '仅连接等待应用后：interface.import 未变'
+    $unchanged = @{}
+    foreach ($k in @($snap.Keys)) { if ($k -ne 'config\mxu-MaaEnd.json') { $unchanged[$k] = $snap[$k] } }
+    Assert-JsonSnapshot -Root $root -Snapshot $unchanged -Phase '仅连接等待应用后' -What '除 config 外的 8 个严格 JSON 未改动'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '仅连接等待应用后：Zipline.json 未改动（原 JSONC 字节一致）'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '仅连接等待应用后：非缓存文件仍 11 个（无生成物）'
+    $backupDir = Join-Path $root 'cache\maaend-patcher-backup'
+    $backupFiles = @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Assert-True ($backupFiles.Count -gt 0) '仅连接等待应用后：生成 config 备份（原始 delay 来源）'
+    $badBackup = @($backupFiles | Where-Object { -not $_.EndsWith('-mxu-MaaEnd.json') })
+    Assert-True ($badBackup.Count -eq 0) '仅连接等待应用后：备份仅来自 config/mxu-MaaEnd.json'
+    $orderedBackups = @($backupFiles | Where-Object { $_.EndsWith('-mxu-MaaEnd.json') } | Sort-Object)
+    $earliestBackup = Read-JsonFile (Join-Path $backupDir $orderedBackups[0])
+    Assert-Equal ([int]$earliestBackup.settings.preActionConnectDelaySec) 12 '仅连接等待应用后：最早 config 备份保留原始 delay=12（ConnectDelayApplied 依据）'
+    Assert-True ($earliestBackup.settings.hotkeys.globalEnabled -eq $true) '仅连接等待应用后：最早 config 备份 globalEnabled=true'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache\maaend-patcher-version.json'))) '仅连接等待应用后：未创建版本记录 meta（未改版本）'
+    foreach ($rel in @('tasks\MaaEndPatcherLaunchTasks.json', 'resource\MaaEndPatcherLaunchTask.ps1', 'resource\MaaEndPatcherLaunchTask.vbs')) {
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $rel))) ("  └ 未生成 {0}" -f $rel)
+    }
+
+    # N-02 修复点 2：仅 delay 改动后点“一键还原”必须出现确认框（hasApplied=ConnectDelayApplied），并成功恢复
+    $restoreWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-RestoreDialogFlow -GuiPid $guiPid -TimeoutMs ($RestoreTimeoutSec * 1000)
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '连接前等待：12 秒', '补丁状态：尚未应用', '一键还原完成') -TimeoutMs 20000 -Message '仅连接等待场景还原后的主窗体状态'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message '仅连接等待还原结束后按钮恢复可用'
+    $restoreMs = [int]$restoreWatch.ElapsedMilliseconds
+    Write-Info ("仅连接等待场景一键还原完成：{0} ms" -f $restoreMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '仅连接等待还原后'
+    Assert-PermissionLabel -Phase '仅连接等待还原后'
+    Assert-CleanUiState -StateText $state -Phase '仅连接等待还原后'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase '仅连接等待还原后' -What '9 个严格 JSON 全部恢复（config delay 回 12）'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '仅连接等待还原后：Zipline.json 字节一致'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '仅连接等待还原后：非缓存文件清单与初始一致（11 个）'
+    Assert-GeneratedAndBackupState -Root $root -Phase '仅连接等待还原后' -ExpectedBackupSuffixes @('-mxu-MaaEnd.json')
+    Assert-True ((-not $dump.Contains('[失败]')) -and (-not $dump.Contains('一键还原存在失败项'))) '仅连接等待还原后：还原日志无失败项'
+    Assert-Contains $dump '已一键撤销本工具补丁并清理生成文件' '仅连接等待还原后：日志记录已撤销补丁（ConnectDelayApplied/hasApplied 闭环）'
+    $cfgRestored = Read-JsonFile (Join-Path $root 'config\mxu-MaaEnd.json')
+    Assert-Equal ([int]$cfgRestored.settings.preActionConnectDelaySec) 12 '仅连接等待还原后：config delay 恢复 12'
+    Assert-True (($cfgRestored.settings.hotkeys.globalEnabled -eq $true) -and ($cfgRestored.settings.theme -eq 'dark')) '仅连接等待还原后：config globalEnabled/theme 保持原值'
+
+    Close-GuiMain -Proc $start.Proc
+    Assert-True ($start.Proc.HasExited) '仅连接等待场景：GUI 正常退出'
+    $settings = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+    Assert-Equal ([string]$settings.lastRoot) $root '仅连接等待场景：退出后 lastRoot = 临时 fixture 目录'
+    $script:LastScenarioApplyMs = $applyMs
+    $script:LastScenarioRestoreMs = $restoreMs
+    $script:LastScenarioStartMs = 0
+    Write-Info ("仅连接等待场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
+}
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -1804,6 +2016,12 @@ try {
     $swStartStopScenario = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-StartStopScenario
     [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'start-stop(启动 MaaEnd 前停止旧进程)'; Assertions = ($script:PassCount - $beforeStartStop); Seconds = [math]::Round($swStartStopScenario.Elapsed.TotalSeconds, 1); ApplyMs = 0; RestoreMs = 0; StartMs = $script:LastScenarioStartMs })
+
+    # ---- 扩展场景 D：仅连接等待 12→10（N-02 delay-only 摘要/一键还原触发） ----
+    $beforeDelayOnly = $script:PassCount
+    $swDelayOnlyScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-DelayOnlyScenario
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'delay-only(仅 connect-delay 12→10/N-02)'; Assertions = ($script:PassCount - $beforeDelayOnly); Seconds = [math]::Round($swDelayOnlyScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs; StartMs = 0 })
 
     $totalSec = Get-ElapsedSeconds
     Write-Step '全部场景通过'
