@@ -1209,7 +1209,7 @@ test('revert-local-hotkey 修复“先备份再找备份”导致撤不掉的缺
   assert.equal(cfg.settings.hotkeys.globalEnabled, true);
   assert.equal(cfg.settings.hotkeys.screenshot, 'F9');
 
-  // 原始配置完全没有 hotkeys 时：回退为开启全局快捷键，且保留已写入的其它配置
+  // 原始配置完全没有 hotkeys 时：撤销应移除本工具写入的 hotkeys，恢复原始结构并保留其它配置
   const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'maaend-patcher-hotkey-test2-'));
   t.after(() => fs.rmSync(root2, { recursive: true, force: true }));
   writeJson(path.join(root2, 'interface.json'), makeInterface());
@@ -1218,7 +1218,7 @@ test('revert-local-hotkey 修复“先备份再找备份”导致撤不掉的缺
   assert.equal(readJson(path.join(root2, 'config', 'mxu-MaaEnd.json')).settings.hotkeys.globalEnabled, false);
   assert.equal(runCli([root2, '--revert-local-hotkey'], { logger: makeLogger() }), 0);
   const cfg2 = readJson(path.join(root2, 'config', 'mxu-MaaEnd.json'));
-  assert.equal(cfg2.settings.hotkeys.globalEnabled, true);
+  assert.equal(cfg2.settings.hotkeys, undefined);
   assert.equal(cfg2.settings.theme, 'light');
 });
 
@@ -1506,6 +1506,45 @@ test('备份按数字时间戳保留和查找，并清理超过上限的旧备�
   }
   const kept = fs.readdirSync(p.backupDir).filter((x) => /^\d+-source\.json$/.test(x));
   assert.equal(kept.length, 20);
+  const keptContents = kept.map((name) => fs.readFileSync(path.join(p.backupDir, name), 'utf8'));
+  assert.ok(keptContents.includes('0'), '最早的一份原始快照必须保留');
+  assert.ok(keptContents.includes('24'), '最新备份必须保留');
+  assert.equal(keptContents.filter((x) => x === '0').length, 1, '原始快照只保留一份');
   assert.ok(fs.existsSync(path.join(p.backupDir, `before-restore-20260101000000-${base}`)));
   assert.ok(new Set(kept).size === 20);
+});
+
+test('备份上限不淘汰最早原始快照：高压力备份后一键还原仍恢复连接等待与快捷键原值', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const configFile = path.join(root, 'config', 'mxu-MaaEnd.json');
+  writeJson(configFile, {
+    settings: {
+      preActionConnectDelaySec: 12,
+      hotkeys: { globalEnabled: true, screenshot: 'F8' },
+      theme: 'dark',
+    },
+    instances: [{ id: 'x', name: '日常' }],
+  });
+  assert.equal(runCli([root, '--connect-delay=10', '--local-hotkey'], { logger: makeLogger() }), 0);
+  assert.equal(readJson(configFile).settings.preActionConnectDelaySec, 10);
+  assert.equal(readJson(configFile).settings.hotkeys.globalEnabled, false);
+
+  // 模拟长时间使用：同名配置备份远超 20 份上限（当前值均为 10/false）。
+  const p = new patcherModule.Patcher(root, { logger: makeLogger() });
+  for (let i = 0; i < 25; i++) p.backupFile(configFile);
+  const backupNames = fs.readdirSync(p.backupDir).filter((name) => /^\d+-mxu-MaaEnd\.json$/.test(name));
+  assert.equal(backupNames.length, 20);
+  const earliest = p.listBackups('mxu-MaaEnd.json')[0];
+  const earliestData = readJson(earliest.file);
+  assert.equal(earliestData.settings.preActionConnectDelaySec, 12, '最早的原始连接等待值应保留');
+  assert.equal(earliestData.settings.hotkeys.globalEnabled, true, '最早的原始快捷键值应保留');
+
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  const after = readJson(configFile);
+  assert.equal(after.settings.preActionConnectDelaySec, 12, '高压力备份后仍应恢复连接等待原始值 12');
+  assert.equal(after.settings.hotkeys.globalEnabled, true, '高压力备份后仍应恢复快捷键原始值 true');
+  assert.equal(after.settings.hotkeys.screenshot, 'F8');
+  assert.equal(after.settings.theme, 'dark');
+  assert.deepEqual(after.instances, [{ id: 'x', name: '日常' }]);
 });

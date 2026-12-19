@@ -21,7 +21,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { parseJsonc } = require('./maaend-patcher.js');
+const { parseJsonc, getInterfaceOfficialFingerprint } = require('./maaend-patcher.js');
 
 const ROOT = __dirname;
 
@@ -173,14 +173,17 @@ function getOriginalVersion(root = ROOT) {
 
   // 读取当前 interface.json 版本。
   let currentInterfaceVersion = '';
+  let currentInterfaceData = null;
   for (const intfFile of [
     path.join(baseDir, 'interface.json'),
     path.join(baseDir, 'assets', 'interface.json'),
   ]) {
     try {
-      const version = getVersionFromData(readJson(intfFile));
+      const data = readJson(intfFile);
+      const version = getVersionFromData(data);
       if (version) {
         currentInterfaceVersion = version;
+        currentInterfaceData = data;
         break;
       }
     } catch (_) {
@@ -195,6 +198,17 @@ function getOriginalVersion(root = ROOT) {
     currentHasCustomSuffix ||
     (currentParsed ? !isUpdateableVersion(currentInterfaceVersion) : false);
 
+  // 官方发布的 preview/alpha/nightly 等非 beta/rc 预发布版：当前版本就是官方版本，
+  // 不能因为 MXU 不自动更新就回退成旧的 beta/备份版本。
+  if (
+    currentParsed &&
+    !currentHasCustomSuffix &&
+    currentInterfaceVersion !== 'DEBUG_VERSION' &&
+    !isUpdateableVersion(currentInterfaceVersion)
+  ) {
+    return currentInterfaceVersion;
+  }
+
   // 当前已是正式版或公测版/rc 时，interface.json 就是可靠来源。
   // 旧备份只在当前版本被改成调试后缀（或当前版本不可用）时才用于还原。
   if (currentInterfaceVersion && currentParsed && !currentIsDebug) {
@@ -203,8 +217,21 @@ function getOriginalVersion(root = ROOT) {
 
   // 版本状态切换记录优先：既支持当前=-custom.N 的记录命中，也支持
   // 旧版 --auto-update 未同步更新 currentVersion 时按同 base 的 sourceVersion 还原。
+  let metaFingerprintInvalid = false;
   try {
-    const meta = readJson(versionMetaFile);
+    let meta = readJson(versionMetaFile);
+    if (
+      meta &&
+      typeof meta.officialFingerprint === 'string' &&
+      meta.officialFingerprint &&
+      currentInterfaceData
+    ) {
+      const currentFingerprint = getInterfaceOfficialFingerprint(currentInterfaceData);
+      if (!currentFingerprint || currentFingerprint !== meta.officialFingerprint) {
+        meta = null;
+        metaFingerprintInvalid = true;
+      }
+    }
     if (meta && typeof meta.sourceVersion === 'string' && meta.sourceVersion.trim()) {
       const source = meta.sourceVersion.trim();
       const parsedSource = parseVersionCore(source);
@@ -223,6 +250,11 @@ function getOriginalVersion(root = ROOT) {
     }
   } catch (_) {
     // 没有记录或记录损坏时继续走备份扫描
+  }
+
+  if (metaFingerprintInvalid && currentHasCustomSuffix) {
+    const stripped = currentInterfaceVersion.replace(CUSTOM_SUFFIX_RE, '');
+    if (parseVersionCore(stripped)) return stripped;
   }
 
   let files = [];
@@ -582,6 +614,8 @@ function validateChannel(value) {
 function parseArgs(argv = process.argv.slice(2), defaultRoot = ROOT) {
   if (!Array.isArray(argv)) throw new TypeError('argv 必须是字符串数组');
   const args = argv.map((arg) => String(arg));
+  // 帮助优先：任意位置出现 --help/-h//? 时直接返回用法，不校验其它参数。
+  if (args.some((arg) => arg === '--help' || arg === '-h' || arg === '/?')) return { help: true };
   const positionals = [];
   let sourceValue = 'auto';
   let cdkValue = null;

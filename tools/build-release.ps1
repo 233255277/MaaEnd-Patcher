@@ -1,6 +1,6 @@
 ﻿param(
     [string]$OutputDir = '',
-    [string]$Version = 'v0.2.4'
+    [string]$Version = 'v0.2.5'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -31,6 +31,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'locale-i18n.test.js 测试失败。' }
     & $node 'tests\update-check.test.js'
     if ($LASTEXITCODE -ne 0) { throw 'update-check.test.js 测试失败。' }
+    & $node --test 'tests\adversarial-qa.test.js'
+    if ($LASTEXITCODE -ne 0) { throw 'adversarial-qa.test.js 测试失败。' }
     & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File 'tests\gui-settings.test.ps1'
     if ($LASTEXITCODE -ne 0) { throw 'gui-settings.test.ps1 测试失败。' }
 } finally {

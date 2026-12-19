@@ -306,6 +306,35 @@ test('getOriginalVersion 当前为调试版时优先同 base 来源，缺失 int
   assert.equal(getOriginalVersion(fallbackRoot), 'v2.0.0');
 });
 
+test('getOriginalVersion 官方非 beta/rc 预发布版与指纹失效的 meta 不会回退到旧 beta', (t) => {
+  const root = makeTempDir(t);
+  writeBackup(root, '1000', { version: 'v3.6.0-beta.3' });
+  writeInterface(root, { version: 'v3.6.0-preview.1', officialPreviewField: 'from-official' });
+  writeJsonFile(path.join(root, 'cache', 'maaend-patcher-version.json'), {
+    sourceVersion: 'v3.6.0-beta.3',
+    baseVersion: '3.6.0',
+    preNum: 3,
+    status: 'stable',
+    currentVersion: 'v3.6.0',
+    officialFingerprint: 'old-official-content-fingerprint',
+  });
+  assert.equal(getOriginalVersion(root), 'v3.6.0-preview.1');
+
+  // custom 版本 + 官方内容已变化（meta 指纹失效）：应回退当前基版本，而不是旧 beta.3。
+  const customRoot = makeTempDir(t);
+  writeBackup(customRoot, '1000', { version: 'v3.6.0-beta.3' });
+  writeInterface(customRoot, { version: 'v3.6.0-custom.3', officialNewField: 'from-ga' });
+  writeJsonFile(path.join(customRoot, 'cache', 'maaend-patcher-version.json'), {
+    sourceVersion: 'v3.6.0-beta.3',
+    baseVersion: '3.6.0',
+    preNum: 3,
+    status: 'debug',
+    currentVersion: 'v3.6.0-custom.3',
+    officialFingerprint: 'stale-fingerprint',
+  });
+  assert.equal(getOriginalVersion(customRoot), 'v3.6.0');
+});
+
 test('getOriginalVersion 官方升级后旧备份与旧状态记录不会把当前版本误报成旧 beta', (t) => {
   const root = makeTempDir(t);
   writeBackup(root, '1000', { version: 'v3.6.0-beta.3' });

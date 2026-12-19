@@ -1171,6 +1171,18 @@ class Patcher {
     this.writeJson(metaFile, meta);
   }
 
+  // 读取版本元数据，并用“官方内容指纹”校验它是否仍对应当前 interface。
+  // 若官方更新过 interface（同号 GA、preview、不同版本等），旧 meta 的来源版本不再可信，返回 null。
+  getValidVersionMeta(currentData) {
+    const meta = this.readVersionMeta();
+    if (!meta) return null;
+    if (meta.officialFingerprint) {
+      const currentFingerprint = getInterfaceOfficialFingerprint(currentData);
+      if (!currentFingerprint || meta.officialFingerprint !== currentFingerprint) return null;
+    }
+    return meta;
+  }
+
   findStatusSourceVersion(file, baseVersion) {
     const backups = this.listBackups(path.basename(file)).slice().reverse();
     let stableCandidate = null;
@@ -1217,7 +1229,7 @@ class Patcher {
     }
 
     const base = parsed.base;
-    let meta = this.readVersionMeta();
+    let meta = this.getValidVersionMeta(data);
     if (
       meta &&
       !(
@@ -1416,9 +1428,11 @@ class Patcher {
 
       const same = this.listBackups(base);
       while (same.length > 20) {
-        const oldest = same.shift();
+        // 始终保留最早的一份原始快照；只淘汰第二早的中间备份。
+        // 否则多次应用/还原后，连接等待、快捷键等“原始值”会被 20 份上限挤掉，导致无法恢复原值。
+        const victim = same.splice(1, 1)[0];
         try {
-          fs.unlinkSync(oldest.file);
+          fs.unlinkSync(victim.file);
         } catch (_) {
           // 忽略清理失败
         }
@@ -1988,7 +2002,7 @@ class Patcher {
     }
 
     const oldVersion = data.version;
-    const meta = this.readVersionMeta();
+    const meta = this.getValidVersionMeta(data);
     let sourceVersion = oldVersion;
     let preNum = getPreReleaseNumber(oldVersion);
     if (
@@ -2317,19 +2331,25 @@ class Patcher {
   isLocalHotkeyPatchedByUs() {
     const file = this.getHotkeyConfigFile();
     if (!file) return false;
+    let current;
+    try {
+      current = this.readJson(file);
+    } catch (_) {
+      return false;
+    }
+    if (!(current.settings && current.settings.hotkeys && current.settings.hotkeys.globalEnabled === false)) {
+      return false;
+    }
     const backups = this.listBackups(path.basename(file)).slice().reverse();
     for (const backup of backups) {
       try {
         const data = this.readJson(backup.file);
-        if (
-          data &&
-          data.settings &&
-          data.settings.hotkeys &&
-          typeof data.settings.hotkeys === 'object' &&
-          data.settings.hotkeys.globalEnabled !== false
-        ) {
-          return true;
-        }
+        if (!data || typeof data !== 'object') continue;
+        const hadSettings = !!(data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings));
+        const hotkeys = hadSettings ? data.settings.hotkeys : null;
+        const hadHotkeys = !!(hotkeys && typeof hotkeys === 'object' && !Array.isArray(hotkeys));
+        // 原始配置可能完全没有 settings/hotkeys；这与 globalEnabled !== false 一样表示“本工具曾从原始状态打补丁”。
+        if (!hadHotkeys || hotkeys.globalEnabled !== false) return true;
       } catch (_) {
         // 跳过损坏备份
       }
@@ -2344,15 +2364,11 @@ class Patcher {
       return { name: 'interface-revert', skipped: true, reason: 'missing' };
     }
     const current = this.readJson(file);
-    const meta = this.readVersionMeta();
+    const rawMeta = this.readVersionMeta();
+    const meta = this.getValidVersionMeta(current);
     const sourceParsed = meta ? parseVersionForStatus(meta.sourceVersion) : null;
-    if (
-      meta &&
-      meta.officialFingerprint &&
-      meta.currentVersion === current.version &&
-      meta.officialFingerprint !== getInterfaceOfficialFingerprint(current)
-    ) {
-      this.log.warn('检测到 interface.json 在版本状态切换后被 MaaEnd 官方更新，跳过版本回退以保留新版内容');
+    if (rawMeta && (!meta || rawMeta.currentVersion !== current.version)) {
+      this.log.warn('检测到 interface.json 在版本状态切换后被 MaaEnd 官方更新，跳过版本回退以保留新版内容（或版本被外部修改）');
       return { name: 'interface-revert', skipped: true, reason: 'official-interface-updated' };
     }
     if (
@@ -2372,7 +2388,7 @@ class Patcher {
     return this.revertInterface();
   }
 
-  cleanupRestoreArtifacts() {
+  cleanupRestoreArtifacts(options = {}) {
     let changed = false;
     const taskDir = this.getTasksDir();
     for (const fileName of [LAUNCH_TASK_FILE, LEGACY_TASK_FILE]) {
@@ -2472,7 +2488,9 @@ class Patcher {
     }
 
     const metaFile = this.getVersionMetaFile();
-    if (fs.existsSync(metaFile)) {
+    // 若本次版本还原失败（例如 interface.json 只读/被占用），保留版本元数据，
+    // 这样修复权限后重试 --restore-all 仍能恢复到最初版本；成功或确认官方已更新时才清理。
+    if (!options.keepVersionMeta && fs.existsSync(metaFile)) {
       try {
         fs.unlinkSync(metaFile);
       } catch (_) {
@@ -2506,9 +2524,10 @@ class Patcher {
       results.push({ name: 'local-hotkey-revert', skipped: true, reason: 'not-patched-by-tool' });
     }
     run('interface-revert', () => this.restoreOriginalInterfaceVersionForFullRestore());
+    const interfaceRevertFailed = results.some((r) => r.name === 'interface-revert' && r.failed);
 
     try {
-      this.cleanupRestoreArtifacts();
+      this.cleanupRestoreArtifacts({ keepVersionMeta: interfaceRevertFailed });
     } catch (err) {
       results.push({
         name: 'restore-cleanup',
@@ -2556,12 +2575,17 @@ class Patcher {
       this.log.info('自动更新当前未被补丁禁用，跳过 interface 撤销');
       return { name: 'interface-revert', skipped: true, reason: 'not-patched' };
     }
+    const rawMeta = this.readVersionMeta();
+    const versionMeta = this.getValidVersionMeta(current);
+    if (rawMeta && rawMeta.currentVersion && rawMeta.currentVersion !== current.version) {
+      this.log.warn('检测到 interface.json 版本已被 MaaEnd 官方更新或外部修改，跳过自动更新补丁撤销以保留新版内容');
+      return { name: 'interface-revert', skipped: true, reason: 'official-interface-updated' };
+    }
 
     // 不能恢复整份备份：其它补丁（旧版制作兼容、任务链启动）也会向 interface.json 追加 import。
-    // 只从最新的“尚未被禁用自动更新”的备份中取回 version 字段，保留其它修改。
-    const backups = this.listBackups(path.basename(file)).slice().reverse();
+    // 回退时优先取最早的“尚未被禁用自动更新”的备份（最接近原始版本），保留其它修改。
+    const backups = this.listBackups(path.basename(file));
     let originalVersion = null;
-    const versionMeta = this.readVersionMeta();
     const currentStatus = getVersionStatus(current.version);
     const sameBaseMeta =
       versionMeta &&
@@ -2586,7 +2610,7 @@ class Patcher {
             break;
           }
         } catch (_) {
-          // 跳过损坏备份，继续找更早的有效备份
+      // 跳过损坏备份，继续找更新的有效备份
         }
       }
     }
@@ -2611,6 +2635,9 @@ class Patcher {
       for (const backup of this.listBackups('ItemTransfer.json').slice().reverse()) {
         try {
           const backupData = this.readJson(backup.file);
+          // 与当前文件内容完全相同的备份可能是补丁态副本（例如失败还原前刚创建的备份）；
+          // 它不能作为原始备份，否则会“还原”回补丁态并误报成功。
+          if (deepEqualJson(backupData, currentItem)) continue;
           const expected = simulateTeleportItemPatch(backupData);
           if (expected && deepEqualJson(expected, currentItem)) {
             matchingBackup = backup;
@@ -2727,32 +2754,36 @@ class Patcher {
       return { name: 'local-hotkey-revert', skipped: true, reason: 'not-patched' };
     }
 
-    // 先查找“原始（globalEnabled 不为 false）”备份，再备份当前文件；
+    // 先查找原始备份（globalEnabled 不为 false，或原始配置本来没有 settings/hotkeys），再备份当前文件；
     // 否则刚创建的备份会包含已补丁状态，被误当作原始配置恢复，导致撤销实际无效。
     const backups = this.listBackups(path.basename(file)).slice().reverse();
-    let originalHotkeys = null;
+    let originalState = null;
     for (const backup of backups) {
       try {
         const backupData = this.readJson(backup.file);
-        if (
-          backupData.settings &&
-          backupData.settings.hotkeys &&
-          typeof backupData.settings.hotkeys === 'object' &&
-          backupData.settings.hotkeys.globalEnabled !== false
-        ) {
-          originalHotkeys = backupData.settings.hotkeys;
-          break;
-        }
+        if (!backupData || typeof backupData !== 'object') continue;
+        const hadSettings = !!(backupData.settings && typeof backupData.settings === 'object' && !Array.isArray(backupData.settings));
+        const hotkeys = hadSettings ? backupData.settings.hotkeys : null;
+        const hadHotkeys = !!(hotkeys && typeof hotkeys === 'object' && !Array.isArray(hotkeys));
+        if (hadHotkeys && hotkeys.globalEnabled === false) continue; // 本工具写入的补丁态备份，不能当原始
+        originalState = { hadSettings, hadHotkeys, hotkeys: hadHotkeys ? hotkeys : null };
+        break;
       } catch (err) {
         this.log.warn('读取快捷键备份失败，继续查找更早备份:', err.message);
       }
     }
 
     this.backupFile(file);
-    if (originalHotkeys) {
-      data.settings.hotkeys = originalHotkeys;
+    if (originalState && originalState.hadHotkeys) {
+      data.settings.hotkeys = originalState.hotkeys;
       this.writeJson(file, data);
       this.log.info('已从备份恢复原始快捷键设置');
+    } else if (originalState) {
+      // 原始配置没有 hotkeys（或整个 settings）：只撤销本工具添加/修改的字段，保留其它用户配置。
+      delete data.settings.hotkeys;
+      if (!originalState.hadSettings && Object.keys(data.settings).length === 0) delete data.settings;
+      this.writeJson(file, data);
+      this.log.info('已撤销快捷键补丁（原始配置没有 hotkeys，已移除本工具写入的快捷键字段）');
     } else {
       data.settings.hotkeys.globalEnabled = true;
       this.writeJson(file, data);
@@ -2993,6 +3024,17 @@ class Patcher {
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
+  // 帮助优先：只要出现帮助别名，就忽略其它参数/冲突并打印用法（避免 --help 组合误报错）。
+  if (Array.isArray(argv) && argv.some((item) => ['--help', '-h', '/?'].includes(String(item)))) {
+    return {
+      root: DEFAULT_ROOT,
+      flags: new Set(),
+      versionStatus: null,
+      connectDelay: null,
+      restoreAll: false,
+      help: true,
+    };
+  }
   let rootArg = null;
   const flags = [];
   let help = false;
@@ -3287,6 +3329,7 @@ module.exports = {
   parseArgs,
   // 基础解析/读写
   parseJsonc,
+  getInterfaceOfficialFingerprint,
   readJsonText,
   writeJsonText,
   unblockZoneIdentifiers,
