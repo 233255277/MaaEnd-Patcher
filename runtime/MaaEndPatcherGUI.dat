@@ -538,6 +538,7 @@ function Get-PatchStatus {
         ConnectDelay          = 5
         ConnectDelayConfigured = $false
         Patched        = $false
+        PartialApplied = $false
     }
     if (-not $status.Exists) { return $status }
 
@@ -719,9 +720,32 @@ function Get-PatchStatus {
     }
 
     # 版本状态现在可自由选择正式版/公测版/调试版，不再要求必须禁用自动更新；
-    # 只要版本可识别且传送补丁与节点已就绪，即视为核心补丁已应用。
+    # 只要版本可识别且传送补丁与节点已就绪，即视为核心补丁已应用（保留原有 Patched 语义）。
     $status.Patched = ($status.AutoUpdate -ne '未知') -and ($status.AutoTeleport -like '已恢复*') -and ($status.NodesReady -eq '已就绪')
+
+    # PartialApplied：任一由本工具应用的功能已生效，仅启用 launch-order / 旧版制作 / 滑索 / 快捷键等可选功能时也能识别为已应用。
+    # 不计入默认的 ConnectDelayConfigured（MXU 既有配置不是本工具应用的证据），也不计入“仅前台（原生默认）”。
+    $status.PartialApplied = $status.Patched -or
+        ($status.AutoUpdate -eq '已禁用（非强制）') -or
+        ($status.AutoTeleport -like '已恢复*') -or
+        ($status.NodesReady -eq '已就绪') -or
+        ($status.LocalHotkey -eq '仅前台（已应用）') -or
+        ($status.LaunchTasks -eq '已启用') -or
+        ($status.LegacyCrafting -eq '已启用') -or
+        ($status.ZiplineAlways -eq '已解锁')
     return $status
+}
+
+function Get-PatchSummaryDisplay {
+    # 补丁状态三级摘要：核心全量已应用（绿）> 部分功能已应用（橙）> 尚未应用（红）。
+    param($Status)
+    if ($Status -and $Status.Patched) {
+        return @{ Text = '补丁状态：已是最新'; ColorName = 'ForestGreen' }
+    }
+    if ($Status -and $Status.PartialApplied) {
+        return @{ Text = '补丁状态：已应用（部分功能）'; ColorName = 'DarkOrange' }
+    }
+    return @{ Text = '补丁状态：尚未应用'; ColorName = 'Firebrick' }
 }
 
 function Update-StatusDisplay {
@@ -770,13 +794,9 @@ function Update-StatusDisplay {
     }
     $lblAdmin.Text = "权限：$adminText"
     $lblAdmin.ForeColor = if ($isAdmin) { [System.Drawing.Color]::ForestGreen } else { [System.Drawing.Color]::Firebrick }
-    if ($s.Patched) {
-        $lblSummary.Text = '补丁状态：已是最新'
-        $lblSummary.ForeColor = [System.Drawing.Color]::ForestGreen
-    } else {
-        $lblSummary.Text = '补丁状态：尚未应用'
-        $lblSummary.ForeColor = [System.Drawing.Color]::Firebrick
-    }
+    $summaryDisplay = Get-PatchSummaryDisplay -Status $s
+    $lblSummary.Text = $summaryDisplay.Text
+    $lblSummary.ForeColor = [System.Drawing.Color]::FromName($summaryDisplay.ColorName)
     if (-not $PreserveSelections -or -not $sameRoot) {
         $cmbVersionStatus.SelectedItem = Get-VersionStatusLabel -Version $s.Version
         $chkTeleport.Checked = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
@@ -1419,6 +1439,14 @@ function Start-MaaEndApp {
                 return
             }
         }
+    }
+
+    # 与“应用补丁”“一键还原”一致：启动前先结束本目录运行中的 MaaEnd/MXU 相关进程，
+    # 避免运行中的实例持有文件或在同步后覆盖刚写入的配置；失败则中止启动（Stop-MaaEndProcess 已弹出提示并写日志）。
+    Write-Log '启动前检查本目录运行中的 MaaEnd/MXU 相关进程...'
+    if (-not (Stop-MaaEndProcess -Root $Root)) {
+        Write-Log '已中止启动：MaaEnd/MXU 进程无法结束。'
+        return
     }
 
     if (-not (Sync-PatchState -Root $Root)) {

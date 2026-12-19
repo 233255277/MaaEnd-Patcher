@@ -3065,10 +3065,11 @@ function printUsage(logger = log) {
   logger.info(
     [
       '用法: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
+      '帮助: --help / -h / ?（也支持 /?）',
       '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --zipline-always  --unblock-files  --all',
       '版本状态: --version-status <stable|beta|debug>（正式版/公测版/调试版），不能与 --auto-update 同用',
       '隐藏设置: --connect-delay <0-60>（MXU 连接前稳定等待秒数，默认 5；5 会移除覆盖值）',
-      '一键还原: --restore-all（撤销本工具全部补丁并清理生成文件，保留 MaaEnd 自身更新与备份）',
+      '一键还原: --restore-all（撤销本工具全部补丁并清理生成文件，保留 MaaEnd 自身更新与备份；不能与其它功能参数同时使用）',
       '撤销: --revert-auto-update  --revert-teleport  --revert-local-hotkey  --revert-launch-order  --revert-legacy-crafting  --revert-zipline-always  --revert-connect-delay',
       '不带功能参数时默认应用 auto-update、teleport、launch-order、legacy-crafting，并清除 Windows 下载来源阻止标记（local-hotkey 需显式指定）。',
       '仅解除 Windows 文件阻止标记可单独运行: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] --unblock-files',

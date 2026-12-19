@@ -586,9 +586,14 @@ function parseArgs(argv = process.argv.slice(2), defaultRoot = ROOT) {
   let sourceValue = 'auto';
   let cdkValue = null;
   let cdkSpecified = false;
+  let help = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--help' || arg === '-h' || arg === '/?') {
+      help = true;
+      continue;
+    }
     if (arg === '--source' || arg === '--cdk') {
       if (i + 1 >= args.length) throw new Error(`${arg} 缺少参数值`);
       const value = args[++i];
@@ -613,6 +618,8 @@ function parseArgs(argv = process.argv.slice(2), defaultRoot = ROOT) {
     }
     positionals.push(arg);
   }
+
+  if (help) return { help: true };
 
   if (positionals.length > 2) {
     throw new Error(
@@ -752,14 +759,44 @@ async function checkUpdate(root, channelArg, options = {}) {
   return result;
 }
 
+function printUsage() {
+  console.log(
+    [
+      '用法: runtime\\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|github|official|mirror] [--cdk <CDK>]',
+      '说明: 外置更新检查核心（供 GUI 调用，内部脚本）；--cdk 仅用于 Mirror酱，也可用环境变量 MIRRORCHYAN_CDK；不写入日志或标准输出。',
+      '帮助: --help / -h / /?',
+    ].join('\n')
+  );
+}
+
+// parseArgs 抛错时拿不到解析后的 cdk；从原始 argv 尽力提取，保证入口级错误也不回显 CDK。
+function extractCdkForRedaction(argv) {
+  if (!Array.isArray(argv)) return '';
+  let cdk = '';
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    if (arg === '--cdk' && i + 1 < argv.length) cdk = String(argv[++i] || '');
+    else if (arg.startsWith('--cdk=')) cdk = arg.slice('--cdk='.length);
+  }
+  return cdk;
+}
+
 async function main(argv = process.argv.slice(2)) {
-  const { root, channel, source = 'auto', cdk = '' } = parseArgs(argv);
+  let cdkForRedaction = '';
   try {
+    cdkForRedaction = extractCdkForRedaction(argv);
+    const parsed = parseArgs(argv);
+    if (parsed.help) {
+      printUsage();
+      return;
+    }
+    const { root, channel, source = 'auto', cdk = '' } = parsed;
+    cdkForRedaction = cdk;
     const result = await checkUpdate(root, channel, { source, cdk });
     // 成功时 stdout 只能出现这一份 JSON，GUI 会直接 ConvertFrom-Json。
     console.log(JSON.stringify(result, null, 2));
   } catch (err) {
-    throw new Error(redactSecret(formatError(err), cdk));
+    throw new Error(redactSecret(formatError(err), cdkForRedaction));
   }
 }
 

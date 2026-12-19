@@ -25,6 +25,28 @@ if ($cdkTip -match '不保存') { throw "CDK tooltip still claims the CDK is not
 if ($cdkTip -notmatch 'settings\.json' -or $cdkTip -notmatch 'XOR\+Base64' -or $cdkTip -notmatch '不写入日志') { throw "CDK tooltip does not match the actual obfuscated-save behavior: $cdkTip" }
 if ($cdkTip -notmatch '清空' -or $cdkTip -notmatch '不是强加密') { throw "CDK tooltip is missing the clear/security caveat: $cdkTip" }
 
+# v0.2.2：启动前必须先结束旧进程再同步；补丁状态摘要需三级分支。
+$startAppFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-MaaEndApp' }, $true)
+if (-not $startAppFn) { throw 'Missing Start-MaaEndApp' }
+$startAppText = $startAppFn.Extent.Text
+$stopIndex = $startAppText.IndexOf('Stop-MaaEndProcess')
+$syncIndex = $startAppText.IndexOf('Sync-PatchState')
+if ($stopIndex -lt 0) { throw 'Start-MaaEndApp must call Stop-MaaEndProcess before syncing/starting' }
+if ($syncIndex -lt 0) { throw 'Start-MaaEndApp must still call Sync-PatchState' }
+if ($stopIndex -ge $syncIndex) { throw 'Start-MaaEndApp must stop old processes before Sync-PatchState' }
+if ($startAppText -notmatch '已中止启动') { throw 'Start-MaaEndApp must abort and log when Stop-MaaEndProcess fails' }
+$summaryFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-PatchSummaryDisplay' }, $true)
+if (-not $summaryFn) { throw 'Missing Get-PatchSummaryDisplay' }
+$summaryText = $summaryFn.Extent.Text
+foreach ($needle in @('补丁状态：已是最新', '补丁状态：已应用（部分功能）', '补丁状态：尚未应用', 'ForestGreen', 'DarkOrange', 'Firebrick')) {
+    if ($summaryText.IndexOf($needle) -lt 0) { throw "Get-PatchSummaryDisplay missing expected value: $needle" }
+}
+$updateFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-StatusDisplay' }, $true)
+if (-not $updateFn -or $updateFn.Extent.Text.IndexOf('Get-PatchSummaryDisplay') -lt 0) { throw 'Update-StatusDisplay must use Get-PatchSummaryDisplay' }
+$patchStatusFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-PatchStatus' }, $true)
+if (-not $patchStatusFn -or $patchStatusFn.Extent.Text.IndexOf('PartialApplied') -lt 0) { throw 'Get-PatchStatus must compute PartialApplied' }
+if ($patchStatusFn.Extent.Text.IndexOf('ConnectDelayConfigured') -lt 0) { throw 'Get-PatchStatus lost ConnectDelayConfigured' }
+
 $names = @(
     'Normalize-RootPath', 'Get-PatcherSettingsPath', 'Read-PatcherSettings', 'Write-PatcherSettings',
     'Get-SavedRootInfo', 'Save-RootPath', 'Test-DirectoryPath', 'Test-FilePath', 'Find-InterfacePath',
@@ -32,7 +54,7 @@ $names = @(
     'Get-MxuConfigFileForRoot', 'Get-CdkForRoot', 'Save-CdkForRoot', 'Clear-StoredCdkForRoot',
     'Write-CacheBlockLog', 'Get-CacheBlockKey', 'ConvertTo-CacheBlockMap', 'Get-CacheBlockState',
     'Set-CacheBlockState', 'Clear-CacheBlockState', 'Sync-BlockStateForRoot', 'Get-AutoBlockDecision',
-    'ConvertTo-NormalizedImportPath', 'Test-ImportContains', 'Get-PatchStatus'
+    'ConvertTo-NormalizedImportPath', 'Test-ImportContains', 'Get-PatchStatus', 'Get-PatchSummaryDisplay'
 )
 foreach ($name in $names) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -295,9 +317,125 @@ try {
     if ([int]$s.ConnectDelay -ne 5 -or $s.ConnectDelayConfigured) { throw 'root without MXU config should keep ConnectDelay=5/unconfigured' }
     if ($s.LocalHotkey -ne '未知') { throw "root without MXU config should report LocalHotkey=未知, got $($s.LocalHotkey)" }
 
+    # ===== 补丁状态三级摘要（Patched / PartialApplied / 尚未应用） =====
+    # 初始干净目录（beta 版本，无任何补丁）→ 尚未应用（红）。
+    $summaryClean = Join-Path $tmp 'MaaEndSummaryClean'
+    New-Item -ItemType Directory -Path $summaryClean -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryClean 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryClean
+    if ($s.Patched -or $s.PartialApplied) { throw 'clean beta fixture should be neither Patched nor PartialApplied' }
+    $d = Get-PatchSummaryDisplay -Status $s
+    if ($d.Text -ne '补丁状态：尚未应用' -or $d.ColorName -ne 'Firebrick') { throw "clean summary should be 尚未应用/Firebrick, got $($d.Text)/$($d.ColorName)" }
+
+    # MXU 既有配置（delay=12、globalEnabled=false 原生仅前台）不算本工具已应用：ConnectDelayConfigured 不计入 PartialApplied。
+    $summaryDelay = Join-Path $tmp 'MaaEndSummaryDelayOnly'
+    New-Item -ItemType Directory -Path (Join-Path $summaryDelay 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $summaryDelay 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryDelay 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryDelay 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":false}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryDelay
+    if (-not $s.MxuConfigPresent -or -not $s.ConnectDelayConfigured) { throw 'delay-only fixture: MXU config/delay should be detected' }
+    if ($s.LocalHotkey -ne '仅前台（原生默认）') { throw "delay-only fixture: LocalHotkey should be 原生默认, got $($s.LocalHotkey)" }
+    if ($s.Patched -or $s.PartialApplied) { throw 'ConnectDelayConfigured and native-default hotkey alone must not count as applied' }
+
+    # 仅 LocalHotkey 已应用（存在 globalEnabled=true 的原始备份）→ PartialApplied，但 Patched 仍 false。
+    [IO.File]::WriteAllText((Join-Path $summaryDelay 'cache\maaend-patcher-backup\3000-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryDelay
+    if ($s.LocalHotkey -ne '仅前台（已应用）') { throw "hotkey-only fixture: LocalHotkey should be 已应用, got $($s.LocalHotkey)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'hotkey-only fixture should be PartialApplied but not Patched' }
+    $d = Get-PatchSummaryDisplay -Status $s
+    if ($d.Text -ne '补丁状态：已应用（部分功能）' -or $d.ColorName -ne 'DarkOrange') { throw "hotkey-only summary wrong: $($d.Text)/$($d.ColorName)" }
+
+    # 仅 AutoUpdate 已禁用（非强制）：custom 版本 → PartialApplied，但 Patched 仍 false。
+    $summaryDebug = Join-Path $tmp 'MaaEndSummaryDebugOnly'
+    New-Item -ItemType Directory -Path $summaryDebug -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryDebug 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-custom.3"}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryDebug
+    if ($s.AutoUpdate -ne '已禁用（非强制）') { throw "debug-only fixture: AutoUpdate should be 已禁用（非强制）, got $($s.AutoUpdate)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'AutoUpdate disabled alone should be PartialApplied but not Patched' }
+
+    # 仅 launch-order（版本仍为 beta，无版本 meta）→ LaunchTasks 已启用 → PartialApplied，Patched false。
+    $summaryLaunch = Join-Path $tmp 'MaaEndSummaryLaunchOnly'
+    $summaryLaunchAssets = Join-Path $summaryLaunch 'assets'
+    New-Item -ItemType Directory -Path (Join-Path $summaryLaunchAssets 'tasks') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $summaryLaunchAssets 'resource') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryLaunchAssets 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3","import":["tasks/MaaEndPatcherLaunchTasks.json"]}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryLaunchAssets 'tasks\MaaEndPatcherLaunchTasks.json'), '{}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryLaunchAssets 'resource\MaaEndPatcherLaunchTask.ps1'), '# stub', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryLaunch
+    if ($s.AutoUpdate -eq '已禁用（非强制）') { throw 'launch-only fixture should keep beta AutoUpdate so only LaunchTasks contributes' }
+    if ($s.AutoTeleport -like '已恢复*' -or $s.NodesReady -eq '已就绪') { throw 'launch-only fixture should not have teleport/nodes applied' }
+    if ($s.LaunchTasks -ne '已启用') { throw "launch-only fixture: LaunchTasks should be 已启用, got $($s.LaunchTasks)" }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'launch-only should be PartialApplied but not Patched' }
+    $d = Get-PatchSummaryDisplay -Status $s
+    if ($d.Text -ne '补丁状态：已应用（部分功能）' -or $d.ColorName -ne 'DarkOrange') { throw "launch-only summary wrong: $($d.Text)/$($d.ColorName)" }
+
+    # 仅 AutoTeleport 已恢复（节点未就绪）→ PartialApplied，Patched false。
+    $summaryTeleport = Join-Path $tmp 'MaaEndSummaryTeleportOnly'
+    New-Item -ItemType Directory -Path (Join-Path $summaryTeleport 'tasks') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryTeleport 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryTeleport 'tasks\ItemTransfer.json'), '{"task":[{"option":["AutoTeleport"]}]}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryTeleport
+    if ($s.AutoTeleport -notlike '已恢复*' -or $s.NodesReady -eq '已就绪') { throw 'teleport-only fixture: expected AutoTeleport restored and NodesReady not ready' }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'teleport-only should be PartialApplied but not Patched' }
+
+    # 仅 NodesReady 已就绪（传送未恢复）→ PartialApplied，Patched false。
+    $summaryNodes = Join-Path $tmp 'MaaEndSummaryNodesOnly'
+    New-Item -ItemType Directory -Path (Join-Path $summaryNodes 'resource\pipeline') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryNodes 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryNodes 'resource\pipeline\nodes.json'), '{"ItemTransfer":{"next":["ItemTransferInBackpack"]}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryNodes
+    if ($s.NodesReady -ne '已就绪' -or $s.AutoTeleport -like '已恢复*') { throw 'nodes-only fixture: expected NodesReady only' }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'nodes-only should be PartialApplied but not Patched' }
+
+    # 仅 LegacyCrafting 已启用（import + 生成文件）→ PartialApplied，Patched false。
+    $summaryLegacy = Join-Path $tmp 'MaaEndSummaryLegacyOnly'
+    New-Item -ItemType Directory -Path (Join-Path $summaryLegacy 'tasks') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryLegacy 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3","import":["tasks/MaaEndPatcherLegacyCrafting.json"]}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryLegacy 'tasks\MaaEndPatcherLegacyCrafting.json'), '{}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryLegacy
+    if ($s.LegacyCrafting -ne '已启用' -or $s.Patched -or -not $s.PartialApplied) { throw "legacy-only should be PartialApplied but not Patched (LegacyCrafting=$($s.LegacyCrafting))" }
+
+    # 仅 ZiplineAlways 已解锁 → PartialApplied，Patched false。
+    $summaryZipline = Join-Path $tmp 'MaaEndSummaryZiplineOnly'
+    New-Item -ItemType Directory -Path (Join-Path $summaryZipline 'tasks\setting') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryZipline 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryZipline 'tasks\setting\Zipline.json'), '{"option":{"ZiplineRouting":{"cases":[{"name":"Always"}]}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryZipline
+    if ($s.ZiplineAlways -ne '已解锁' -or $s.Patched -or -not $s.PartialApplied) { throw "zipline-only should be PartialApplied but not Patched (ZiplineAlways=$($s.ZiplineAlways))" }
+
+    # 全量应用（custom 版本 + 传送 + 节点 + launch）→ Patched=true、PartialApplied=true → 已是最新（绿）。
+    $summaryFull = Join-Path $tmp 'MaaEndSummaryFull'
+    $summaryFullAssets = Join-Path $summaryFull 'assets'
+    New-Item -ItemType Directory -Path (Join-Path $summaryFullAssets 'tasks') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $summaryFullAssets 'resource\pipeline') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $summaryFullAssets 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-custom.3","import":["tasks/MaaEndPatcherLaunchTasks.json"]}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryFullAssets 'tasks\ItemTransfer.json'), '{"task":[{"option":["AutoTeleport"]}]}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryFullAssets 'resource\pipeline\nodes.json'), '{"ItemTransfer":{"next":["ItemTransferInBackpack"]}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryFullAssets 'tasks\MaaEndPatcherLaunchTasks.json'), '{}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryFullAssets 'resource\MaaEndPatcherLaunchTask.ps1'), '# stub', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryFull
+    if (-not $s.Patched -or -not $s.PartialApplied) { throw "full fixture should be Patched and PartialApplied (Patched=$($s.Patched), AutoUpdate=$($s.AutoUpdate), Teleport=$($s.AutoTeleport), Nodes=$($s.NodesReady))" }
+    $d = Get-PatchSummaryDisplay -Status $s
+    if ($d.Text -ne '补丁状态：已是最新' -or $d.ColorName -ne 'ForestGreen') { throw "full summary should be 已是最新/ForestGreen, got $($d.Text)/$($d.ColorName)" }
+
+    # 保留 Patched 语义：beta 版本（AutoUpdate=未禁用）下，只要版本可识别+传送+节点就绪，仍为已是最新。
+    [IO.File]::WriteAllText((Join-Path $summaryFullAssets 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3","import":["tasks/MaaEndPatcherLaunchTasks.json"]}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $summaryFull
+    if ($s.AutoUpdate -eq '已禁用（非强制）') { throw 'beta full fixture should not have AutoUpdate disabled' }
+    if (-not $s.Patched -or -not $s.PartialApplied) { throw 'Patched semantics must stay: beta version + teleport + nodes => Patched' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已是最新') { throw 'beta full fixture summary should be 已是最新' }
+
+    # Get-PatchSummaryDisplay 纯逻辑：Patched 优先于 PartialApplied；两者皆 false → 尚未应用。
+    $d = Get-PatchSummaryDisplay -Status ([ordered]@{ Patched = $true; PartialApplied = $true })
+    if ($d.Text -ne '补丁状态：已是最新' -or $d.ColorName -ne 'ForestGreen') { throw 'summary precedence: Patched should win over PartialApplied' }
+    $d = Get-PatchSummaryDisplay -Status ([ordered]@{ Patched = $false; PartialApplied = $false })
+    if ($d.Text -ne '补丁状态：尚未应用' -or $d.ColorName -ne 'Firebrick') { throw 'summary fallback should be 尚未应用/Firebrick' }
+
     Write-Output '[OK] GUI settings: lastRoot round-trip and official-compatible CDK storage'
     Write-Output '[OK] GUI settings: per-root cache-block persistence (auto/manual, restart, multi-root, save failures)'
     Write-Output '[OK] GUI settings: assets/config status, actual cfg basename hotkey backup, CDK tooltip/dead-code checks'
+    Write-Output '[OK] GUI settings: three-level patch summary (Patched / PartialApplied / not applied) and Start-MaaEndApp stop-before-sync'
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }
     if ($null -eq $originalAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $originalAppData }

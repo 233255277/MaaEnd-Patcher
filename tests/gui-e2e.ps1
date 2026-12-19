@@ -9,6 +9,15 @@
     操作真实控件（文本框 ValuePattern、复选框 TogglePattern、下拉框 SelectionItemPattern），
     点击“应用补丁”与“一键还原”，校验界面状态标签、真实文件与生成物，最后关闭并重启验证
      remembered lastRoot 与干净状态，同时验证同一 LOCALAPPDATA 的单实例提示。
+    一次运行依次执行 3 个真实 GUI 场景：
+      A. 主场景（release 根布局）：全量功能（版本调试版/快捷键/滑索/库存转移/任务链启动/等待 10）、
+         应用→断言→一键还原→断言→关闭→重启记住目录且干净→单实例提示→再次关闭；
+      B. assets/config 布局（F-02 回归）：assets/interface.json + assets/config/mxu-MaaEnd.json，
+         初始识别连接等待 12 秒（输入框 enabled）与快捷键“全局”；UIA 改等待 10 + 勾选快捷键并应用，
+         断言 assets/config 写入且校验通过、摘要为“已应用（部分功能）”，一键还原后全部恢复；
+      C. 仅 launch-order 部分功能摘要：仅勾选“解除启动游戏置顶限制”（不改版本、不勾其它功能），
+         应用后 Patched=false/PartialApplied=true → “补丁状态：已应用（部分功能）”，
+         还原后回到“尚未应用”，且生成任务/节点/导入被清理。
     不读取、不启动、不修改真实 MaaEnd 安装目录；只清理本脚本启动的 GUI 进程与自己的临时目录。
     本文件必须保持 UTF-8 BOM（Windows PowerShell 5.1 读取中文字面量所需）。
 
@@ -48,6 +57,13 @@
     版本预期：
       * fixture 的 interface.version 为 v3.6.0-beta.3；选择“调试版”后，当前补丁核心按 beta 序号生成
         v3.6.0-custom.3（不是 custom.1）。应用/还原断言均以实际规则为准。
+    摘要规则（v0.2.2 GUI 起）：
+      * Patched = AutoUpdate≠未知 且 AutoTeleport 已恢复 且 NodesReady 已就绪 → “补丁状态：已是最新”；
+      * 否则 PartialApplied（AutoUpdate 已禁用 / AutoTeleport 已恢复 / NodesReady 已就绪 /
+        LocalHotkey 仅前台（已应用）/ LaunchTasks 已启用 / LegacyCrafting 已启用 / ZiplineAlways 已解锁，
+        不计默认 ConnectDelayConfigured）→ “补丁状态：已应用（部分功能）”；
+      * 否则 “补丁状态：尚未应用”。主场景全量应用后为“已是最新”；assets 场景应用后（LocalHotkey 已应用）
+        与仅 launch-order 场景应用后均为“已应用（部分功能）”。
 #>
 [CmdletBinding()]
 param(
@@ -85,6 +101,9 @@ $script:ForceProjectToolHome = [bool]$ForceProjectToolHome
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:NoticeDump = ''
 $script:PermissionDump = ''
+$script:ScenarioStats = New-Object System.Collections.ArrayList
+$script:LastScenarioApplyMs = 0
+$script:LastScenarioRestoreMs = 0
 
 $script:TitleMain = 'MaaEnd 补丁管理工具'
 $script:OriginalImports = @(
@@ -474,13 +493,16 @@ function Close-GuiMain {
 # fixture / 快照 / 断言
 # ---------------------------------------------------------------------------
 function Build-Fixture {
-    param([string]$Root, [string]$LocalDir)
+    param([string]$Root, [string]$LocalDir, [string]$AssetBase = '')
+    # AssetBase 默认等于 Root（release 根布局）；assets 布局场景传入 <root>\assets。
+    if ([string]::IsNullOrWhiteSpace($AssetBase)) { $AssetBase = $Root }
+    $Base = $AssetBase
     foreach ($d in @('config', 'tasks\setting', 'tasks\pretasks', 'resource\pipeline', 'resource_adb\pipeline', 'agent')) {
-        New-Item -ItemType Directory -Path (Join-Path $Root $d) -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $Base $d) -Force | Out-Null
     }
     New-Item -ItemType Directory -Path (Join-Path $LocalDir 'MaaEndPatcher') -Force | Out-Null
 
-    Write-JsonFile -Path (Join-Path $Root 'interface.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'interface.json') -Value ([ordered]@{
         interface_version = 2
         name              = 'MaaEnd'
         version           = 'v3.6.0-beta.3'
@@ -491,7 +513,7 @@ function Build-Fixture {
         task              = @()
         import            = $script:OriginalImports
     })
-    Write-JsonFile -Path (Join-Path $Root 'tasks\pretasks\LaunchGamePC.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'tasks\pretasks\LaunchGamePC.json') -Value ([ordered]@{
         pretask = [ordered]@{
             controller = @('Win32-Front')
             exec       = 'agent/go-service'
@@ -513,7 +535,7 @@ function Build-Fixture {
             }
         }
     })
-    Write-JsonFile -Path (Join-Path $Root 'tasks\pretasks\LaunchCloudWeb.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'tasks\pretasks\LaunchCloudWeb.json') -Value ([ordered]@{
         pretask = [ordered]@{
             controller = @('CloudWeb')
             exec       = 'agent/go-service'
@@ -523,10 +545,10 @@ function Build-Fixture {
             option     = @()
         }
     })
-    Write-JsonFile -Path (Join-Path $Root 'tasks\CloseGamePC.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'tasks\CloseGamePC.json') -Value ([ordered]@{
         task = @([ordered]@{ name = 'CloseGamePC'; entry = 'CloseGamePC'; controller = @('Win32-Front') })
     })
-    Write-JsonFile -Path (Join-Path $Root 'tasks\Crafting.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'tasks\Crafting.json') -Value ([ordered]@{
         task   = @([ordered]@{
             name       = 'Crafting'
             label      = '$task.Crafting.label'
@@ -552,13 +574,13 @@ function Build-Fixture {
             }
         }
     })
-    Write-JsonFile -Path (Join-Path $Root 'tasks\ItemTransfer.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'tasks\ItemTransfer.json') -Value ([ordered]@{
         task   = @([ordered]@{ name = 'ItemTransfer'; entry = 'ItemTransfer'; option = @('WhatToTransfer') })
         option = [ordered]@{
             WhatToTransfer = [ordered]@{ type = 'select'; cases = @([ordered]@{ name = 'All' }) }
         }
     })
-    Write-JsonFile -Path (Join-Path $Root 'resource\pipeline\nodes.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'resource\pipeline\nodes.json') -Value ([ordered]@{
         InCrafting                              = [ordered]@{ recognition = [ordered]@{ type = 'OCR'; param = [ordered]@{ expected = @('简易制作') } } }
         SceneEnterMenuBackpackWithDepot         = [ordered]@{}
         SceneAnyEnterWorld                      = [ordered]@{}
@@ -569,8 +591,8 @@ function Build-Fixture {
         ItemTransferAfterStart                  = [ordered]@{}
         ItemTransferInBackpack                  = [ordered]@{}
     })
-    Write-JsonFile -Path (Join-Path $Root 'resource_adb\pipeline\nodes.json') -Value ([ordered]@{})
-    Write-JsonFile -Path (Join-Path $Root 'config\mxu-MaaEnd.json') -Value ([ordered]@{
+    Write-JsonFile -Path (Join-Path $Base 'resource_adb\pipeline\nodes.json') -Value ([ordered]@{})
+    Write-JsonFile -Path (Join-Path $Base 'config\mxu-MaaEnd.json') -Value ([ordered]@{
         settings  = [ordered]@{
             preActionConnectDelaySec = 12
             hotkeys                 = [ordered]@{ globalEnabled = $true; screenshot = 'F8' }
@@ -578,7 +600,7 @@ function Build-Fixture {
         }
         instances = @([ordered]@{ name = 'Test'; controllerName = 'CloudWeb' })
     })
-    Write-TextFile -Path (Join-Path $Root 'agent\go-service.exe') -Text ''
+    Write-TextFile -Path (Join-Path $Base 'agent\go-service.exe') -Text ''
     # 模拟官方带注释/隐藏 Always 的 JSONC 文件；恢复后应为严格 JSON（注释不保证保留）。
     $zipline = @'
 {
@@ -599,7 +621,7 @@ function Build-Fixture {
   "extraField": { "keep": true },
 }
 '@
-    Write-TextFile -Path (Join-Path $Root 'tasks\setting\Zipline.json') -Text $zipline
+    Write-TextFile -Path (Join-Path $Base 'tasks\setting\Zipline.json') -Text $zipline
     Write-JsonFile -Path (Join-Path $LocalDir 'MaaEndPatcher\settings.json') -Value ([ordered]@{ lastRoot = $Root })
 }
 
@@ -823,6 +845,426 @@ function Initialize-ToolHome {
     if (-not $writable2) { throw '临时工具副本中的 node.exe 仍无法写入 TEMP（完整性标签/权限/安全软件拦截），无法继续 GUI E2E' }
     Write-Info ("临时工具目录（同字节副本，node.exe 大小/修改时间一致）：{0}" -f $tool)
     return @{ Path = $tool; Mode = 'temp-mirror' }
+}
+
+# ---------------------------------------------------------------------------
+# 扩展场景辅助：assets/config 布局、仅 launch-order 部分功能摘要
+# ---------------------------------------------------------------------------
+function Get-CanonicalSnapshot {
+    param([string]$Root, [string[]]$RelativePaths)
+    $snap = @{}
+    foreach ($rel in $RelativePaths) {
+        $snap[$rel] = ConvertTo-CanonicalJson (Read-JsonFile (Join-Path $Root $rel))
+    }
+    return $snap
+}
+
+function Assert-JsonSnapshot {
+    param([string]$Root, [hashtable]$Snapshot, [string]$Phase, [string]$What)
+    $bad = @()
+    foreach ($rel in @($Snapshot.Keys)) {
+        try {
+            $current = ConvertTo-CanonicalJson (Read-JsonFile (Join-Path $Root $rel))
+            if ($current -ne $Snapshot[$rel]) { $bad += $rel }
+        } catch {
+            $bad += ($rel + '（解析失败）')
+        }
+    }
+    if ($bad.Count -gt 0) { throw ("{0}：{1} 与初始快照不一致：{2}" -f $Phase, $What, ($bad -join '; ')) }
+    Add-Pass ("{0}：{1}（{2} 个 JSON）与初始快照语义一致" -f $Phase, $What, @($Snapshot.Keys).Count)
+}
+
+function Assert-RawFileHash {
+    param([string]$Path, [string]$ExpectedHash, [string]$Message)
+    Assert-Equal ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash) $ExpectedHash $Message
+}
+
+function Assert-GeneratedAndBackupState {
+    param(
+        [string]$Root,
+        [string]$Phase,
+        [string[]]$GeneratedPaths = @('tasks\MaaEndPatcherLaunchTasks.json', 'resource\MaaEndPatcherLaunchTask.ps1', 'resource\MaaEndPatcherLaunchTask.vbs', 'cache\maaend-patcher-version.json'),
+        [string[]]$ExpectedBackupSuffixes = @()
+    )
+    foreach ($rel in $GeneratedPaths) {
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $Root $rel))) ("{0}：生成物/版本记录已清理：{1}" -f $Phase, $rel)
+    }
+    $cacheDir = Join-Path $Root 'cache'
+    $backupDir = Join-Path $cacheDir 'maaend-patcher-backup'
+    Assert-True (Test-Path -LiteralPath $backupDir -PathType Container) ("{0}：备份目录保留" -f $Phase)
+    $cacheFiles = @(Get-ChildItem -LiteralPath $cacheDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($cacheDir.Length).TrimStart('\') })
+    $nonBackup = @($cacheFiles | Where-Object { $_ -notmatch '^maaend-patcher-backup\\' })
+    Assert-True ($nonBackup.Count -eq 0) ("{0}：cache 下除备份目录外无残留（无版本记录元数据）" -f $Phase)
+    $backupFiles = @($cacheFiles | Where-Object { $_ -match '^maaend-patcher-backup\\' } | ForEach-Object { Split-Path -Leaf $_ })
+    Assert-True ($backupFiles.Count -gt 0) ("{0}：备份目录保留 {1} 个备份文件" -f $Phase, $backupFiles.Count)
+    if (@($ExpectedBackupSuffixes).Count -gt 0) {
+        $unexpected = @()
+        foreach ($name in $backupFiles) {
+            $ok = $false
+            foreach ($suffix in $ExpectedBackupSuffixes) { if ($name.EndsWith($suffix)) { $ok = $true; break } }
+            if (-not $ok) { $unexpected += $name }
+        }
+        if ($unexpected.Count -gt 0) { throw ("{0}：备份目录出现非预期备份：{1}" -f $Phase, ($unexpected -join ', ')) }
+        foreach ($suffix in $ExpectedBackupSuffixes) {
+            Assert-True (@($backupFiles | Where-Object { $_.EndsWith($suffix) }).Count -gt 0) ("  └ 备份包含被修改的 {0}" -f $suffix.TrimStart('-'))
+        }
+    }
+}
+
+function Invoke-RestoreDialogFlow {
+    param([int]$GuiPid, [int]$TimeoutMs = 20000)
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '一键还原') -GuiPid $GuiPid
+    Assert-Contains $r 'CLICKED|一键还原' '点击“一键还原”按钮'
+    $confirmDump = Wait-DialogDump -Title '一键还原备份' -GuiPid $GuiPid -Needle '将一键还原本工具添加的全部补丁' -TimeoutMs 10000
+    Assert-Contains $confirmDump '将一键还原本工具添加的全部补丁' '一键还原确认框说明还原范围'
+    Assert-Contains $confirmDump '不会用旧备份强行覆盖新版结构' '一键还原确认框说明更新保护'
+    Assert-True ($confirmDump.Contains('是(&Y)') -and $confirmDump.Contains('否(&N)')) '一键还原确认框提供 是(&Y) / 否(&N)'
+    $r = Invoke-Driver -DriverArgs @('click', '一键还原备份', '是(&Y)') -GuiPid $GuiPid
+    Assert-Contains $r 'CLICKED|是(&Y)' '点击确认框“是(&Y)”'
+    $successDump = Wait-DialogDump -Title '一键还原' -GuiPid $GuiPid -Needle '一键还原完成。' -TimeoutMs $TimeoutMs
+    Assert-Contains $successDump '一键还原完成。' '显示“一键还原完成”成功提示'
+    Assert-Contains $successDump '备份仍保留在 cache\maaend-patcher-backup' '成功提示说明备份保留'
+    $r = Invoke-Driver -DriverArgs @('click', '一键还原', '确定') -GuiPid $GuiPid
+    Assert-Contains $r 'CLICKED|确定' '点击成功提示“确定”'
+}
+
+# 扩展场景 A：assets/interface.json + assets/config/mxu-MaaEnd.json 布局（覆盖 F-02 修复）。
+# 初始应识别 MxuConfigPresent（连接等待 12 秒、输入框 enabled、快捷键：全局非未知、摘要尚未应用）。
+# 真实 UIA 改等待 12→10 并勾选快捷键；应用后 assets/config 写入 10/false，日志无“补丁同步校验失败”，
+# 摘要按新规则为“已应用（部分功能）”（LocalHotkey 已应用，但 teleport/nodes 未就绪，Patched=false）。
+function Invoke-AssetsConfigScenario {
+    Write-Step '扩展场景 A：assets/config 布局（assets/interface.json + assets/config/mxu-MaaEnd.json）'
+    $base = Join-Path $script:TempBase 'assets'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    $assetBase = Join-Path $root 'assets'
+    Build-Fixture -Root $root -LocalDir $local -AssetBase $assetBase
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+    Assert-Equal $origFiles.Count 11 'assets 场景：fixture 含 11 个初始文件（assets/ 下 10 JSON + agent/go-service.exe）'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'interface.json'))) 'assets 场景：根目录无 interface.json（确为 assets 布局）'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'config'))) 'assets 场景：根目录无 config/（配置位于 assets/config）'
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'assets\config\mxu-MaaEnd.json') -PathType Leaf) 'assets 场景：fixture 配置位于 assets/config/mxu-MaaEnd.json'
+    $zipPath = Join-Path $root 'assets\tasks\setting\Zipline.json'
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+    $strictRels = @(
+        'assets\interface.json',
+        'assets\config\mxu-MaaEnd.json',
+        'assets\tasks\ItemTransfer.json',
+        'assets\resource\pipeline\nodes.json',
+        'assets\resource_adb\pipeline\nodes.json',
+        'assets\tasks\CloseGamePC.json',
+        'assets\tasks\Crafting.json',
+        'assets\tasks\pretasks\LaunchGamePC.json',
+        'assets\tasks\pretasks\LaunchCloudWeb.json'
+    )
+    $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $strictRels
+    $assetsInitial = [ordered]@{
+        '版本'         = '版本：v3.6.0-beta.3'
+        '自动更新'     = '自动更新：未禁用（仍会自动更新）'
+        '库存转移'     = '库存转移：未恢复（强制传送）'
+        '库存转移流程' = '库存转移流程：未就绪'
+        '快捷键'       = '快捷键：全局'
+        '启动游戏任务' = '启动游戏任务：未启用'
+        '旧版制作兼容' = '旧版制作兼容：未启用'
+        '滑索隐藏选项' = '滑索隐藏选项：未解锁'
+        '连接前等待'   = '连接前等待：12 秒'
+        '补丁状态'     = '补丁状态：尚未应用'
+    }
+    $assetsApplied = [ordered]@{
+        '版本'         = '版本：v3.6.0-beta.3'
+        '自动更新'     = '自动更新：未禁用（仍会自动更新）'
+        '库存转移'     = '库存转移：未恢复（强制传送）'
+        '库存转移流程' = '库存转移流程：未就绪'
+        '快捷键'       = '快捷键：仅前台（已应用）'
+        '启动游戏任务' = '启动游戏任务：未启用'
+        '旧版制作兼容' = '旧版制作兼容：未启用'
+        '滑索隐藏选项' = '滑索隐藏选项：未解锁'
+        '连接前等待'   = '连接前等待：10 秒'
+        '补丁状态'     = '补丁状态：已应用（部分功能）'
+    }
+
+    $start = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+    $guiPid = $start.Proc.Id
+    [void]$script:TrackedPids.Add($guiPid)
+    Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) 'assets 场景：启动时出现“用户须知”并已点击确定'
+    Assert-Contains $start.NoticeDump '用户须知：' 'assets 场景：用户须知正文已加载'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '连接前等待：12 秒', '快捷键：全局') -TimeoutMs 12000 -Message 'assets 场景初始状态加载'
+    $state = Get-MainState -GuiPid $guiPid
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $assetsInitial -Phase 'assets 初始'
+    Assert-PermissionLabel -Phase 'assets 初始'
+    Assert-True ($state.Contains('STATE|Edit|' + $root + '|enabled=True')) 'assets 初始：界面路径为临时 assets fixture'
+    Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) 'assets 初始：连接等待输入框检测到 assets/config 且 enabled（值 12）'
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) 'assets 初始：版本下拉 = 公测版'
+    foreach ($lbl in @('库存转移移除强制传送', '快捷键仅 MaaEnd 前台生效', '解除启动游戏置顶限制', '兼容旧版简易制作/批量制作', '解锁滑索「始终启用」隐藏选项')) {
+        Assert-True ($state.Contains('STATE|CheckBox|' + $lbl + '|Off|')) ("assets 初始：复选框 [{0}] = Off" -f $lbl)
+    }
+    Assert-True (-not $dump.Contains('快捷键：未知')) 'assets 初始：快捷键状态不为“未知”（assets/config 已被读取）'
+    Assert-True (-not $dump.Contains('连接前等待：-')) 'assets 初始：连接等待不为“-”（MxuConfigPresent=true）'
+    Assert-Contains $dump '已恢复上次使用的 MaaEnd 目录：' 'assets 场景：启动日志记录按临时 LOCALAPPDATA 恢复目录'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 初始：fixture 文件未改动'
+
+    $r = Invoke-Driver -DriverArgs @('toggle', $script:TitleMain, '快捷键仅 MaaEnd 前台生效', 'on') -GuiPid $guiPid
+    Write-Info ("toggle: {0}" -f $r)
+    Assert-Contains $r 'TOGGLE|ok|' 'assets 场景：UIA 勾选“快捷键仅 MaaEnd 前台生效”'
+    Assert-Contains $r '|method=uia' '  └ 由 TogglePattern 生效'
+    $r = Invoke-Driver -DriverArgs @('set-edit', $script:TitleMain, '12', '10') -GuiPid $guiPid
+    Write-Info ("set-edit: {0}" -f $r)
+    Assert-Contains $r 'SET_EDIT|ok|10|method=uia' 'assets 场景：UIA 修改连接等待 12 → 10'
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($state.Contains('STATE|CheckBox|快捷键仅 MaaEnd 前台生效|On|')) 'assets 操作后：快捷键复选框 = On'
+    Assert-True ($state.Contains('STATE|Edit|10|enabled=True')) 'assets 操作后：连接等待输入框 = 10 且 enabled'
+
+    $applyWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '应用补丁') -GuiPid $guiPid
+    Write-Info ("apply click: {0}" -f $r)
+    Assert-Contains $r 'CLICKED|应用补丁' 'assets 场景：点击“应用补丁”'
+    $applyOk = $false
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($waitSw.ElapsedMilliseconds -lt ($ApplyTimeoutSec * 1000)) {
+        try {
+            $cfgNow = Read-JsonFile (Join-Path $root 'assets\config\mxu-MaaEnd.json')
+            if (([int]$cfgNow.settings.preActionConnectDelaySec -eq 10) -and ($cfgNow.settings.hotkeys.globalEnabled -eq $false)) {
+                $dNow = Get-MainDump -GuiPid $guiPid
+                if ($dNow.Contains('补丁同步完成') -and $dNow.Contains('连接前等待：10 秒') -and $dNow.Contains('补丁状态：已应用（部分功能）')) { $applyOk = $true; break }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $applyOk) {
+        $cd = ''
+        try { $cd = Get-MainDump -GuiPid $guiPid } catch { }
+        throw ("assets 场景：等待应用补丁完成超时`n最近日志（尾部）：`n{0}" -f (Get-DumpLogText -Dump $cd -TailLines 30))
+    }
+    Add-Pass 'assets 场景：应用补丁完成（assets/config 写入 + 标签更新）'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '快捷键：仅前台（已应用）', '连接前等待：10 秒', '补丁状态：已应用（部分功能）', '补丁同步完成') -TimeoutMs 20000 -Message 'assets 场景应用后的标签与日志'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message 'assets 场景应用结束后按钮恢复可用'
+    $applyMs = [int]$applyWatch.ElapsedMilliseconds
+    Write-Info ("assets 场景应用完成：{0} ms" -f $applyMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $assetsApplied -Phase 'assets 应用后'
+    Assert-PermissionLabel -Phase 'assets 应用后'
+    Assert-True ($state.Contains('STATE|CheckBox|快捷键仅 MaaEnd 前台生效|On|')) 'assets 应用后：快捷键复选框 = On'
+    Assert-True ($state.Contains('STATE|CheckBox|库存转移移除强制传送|Off|')) 'assets 应用后：未勾选的库存转移保持 Off'
+    Assert-True ($state.Contains('STATE|CheckBox|解锁滑索「始终启用」隐藏选项|Off|')) 'assets 应用后：未勾选的滑索保持 Off'
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) 'assets 应用后：版本下拉保持 公测版（未改版本）'
+    Assert-True ($state.Contains('STATE|Edit|10|enabled=True')) 'assets 应用后：连接等待输入框 = 10'
+    Assert-Contains $dump '正在执行补丁动作：--version-status=beta' 'assets 应用日志：动作含 --version-status=beta（已是公测版，跳过切换）'
+    foreach ($flag in @('--local-hotkey', '--connect-delay=10', '--unblock-files')) { Assert-Contains $dump $flag ("  └ assets 应用日志含 {0}" -f $flag) }
+    Assert-Contains $dump '补丁同步完成。MaaEnd 进程已结束，下次启动时生效。' 'assets 应用日志：补丁同步完成'
+    Assert-True ((-not $dump.Contains('补丁同步校验失败')) -and (-not $dump.Contains('[失败]')) -and (-not $dump.Contains('备份失败'))) 'assets 应用日志无失败项（F-02：assets/config 写入并校验通过）'
+    Assert-Contains $dump '已将 MXU 连接前稳定等待设为 10 秒' 'assets 应用日志：连接等待写入 10 秒'
+    Assert-Contains $dump '已将快捷键改为仅 MaaEnd 前台生效（关闭全局快捷键）' 'assets 应用日志：快捷键写入仅前台'
+    Assert-Contains $dump '版本状态已是「公测版」' 'assets 应用日志：版本状态已是公测版而跳过'
+    $cfg = Read-JsonFile (Join-Path $root 'assets\config\mxu-MaaEnd.json')
+    Assert-Equal ([int]$cfg.settings.preActionConnectDelaySec) 10 'assets 应用后：assets/config/preActionConnectDelaySec = 10'
+    Assert-True ($cfg.settings.hotkeys.globalEnabled -eq $false) 'assets 应用后：assets/config/hotkeys.globalEnabled = false'
+    Assert-True (($cfg.settings.theme -eq 'dark') -and ($cfg.settings.hotkeys.screenshot -eq 'F8') -and (@($cfg.instances).Count -eq 1) -and ($cfg.instances[0].controllerName -eq 'CloudWeb')) 'assets 应用后：assets/config 其余字段（theme/screenshot/instances）保留'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'config'))) 'assets 应用后：根目录未误建 config/（仍只用 assets/config）'
+    $intf = Read-JsonFile (Join-Path $root 'assets\interface.json')
+    Assert-Equal ([string]$intf.version) 'v3.6.0-beta.3' 'assets 应用后：版本仍为 v3.6.0-beta.3（未改版本状态）'
+    Assert-SequenceEqual -Actual @($intf.import) -Expected $script:OriginalImports -Message 'assets 应用后：interface.import 未变'
+    $unchanged = @{}
+    foreach ($k in @($snap.Keys)) { if ($k -ne 'assets\config\mxu-MaaEnd.json') { $unchanged[$k] = $snap[$k] } }
+    Assert-JsonSnapshot -Root $root -Snapshot $unchanged -Phase 'assets 应用后' -What '除 assets/config 外的 8 个 JSON 未改动'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message 'assets 应用后：Zipline.json 未改动（原 JSONC 字节一致）'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 应用后：非缓存文件清单不变（无生成物）'
+    $backupDir = Join-Path $root 'cache\maaend-patcher-backup'
+    $backupFiles = @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Assert-True ($backupFiles.Count -gt 0) 'assets 应用后：生成 assets/config 备份'
+    $badBackup = @($backupFiles | Where-Object { -not $_.EndsWith('-mxu-MaaEnd.json') })
+    Assert-True ($badBackup.Count -eq 0) 'assets 应用后：备份仅来自 assets/config（无 interface/nodes 备份）'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache\maaend-patcher-version.json'))) 'assets 应用后：未创建版本记录 meta（未改版本）'
+
+    $restoreWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-RestoreDialogFlow -GuiPid $guiPid -TimeoutMs ($RestoreTimeoutSec * 1000)
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '连接前等待：12 秒', '快捷键：全局', '补丁状态：尚未应用', '一键还原完成') -TimeoutMs 20000 -Message 'assets 场景还原后的主窗体状态'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message 'assets 场景还原结束后按钮恢复可用'
+    $restoreMs = [int]$restoreWatch.ElapsedMilliseconds
+    Write-Info ("assets 场景一键还原完成：{0} ms" -f $restoreMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $assetsInitial -Phase 'assets 还原后'
+    Assert-PermissionLabel -Phase 'assets 还原后'
+    Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) 'assets 还原后：连接等待输入框恢复 12 且 enabled'
+    Assert-True ($state.Contains('STATE|CheckBox|快捷键仅 MaaEnd 前台生效|Off|')) 'assets 还原后：快捷键复选框 = Off'
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) 'assets 还原后：版本下拉 = 公测版'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase 'assets 还原后' -What '9 个严格 JSON 全部恢复'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message 'assets 还原后：Zipline.json 字节一致'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'assets 还原后：非缓存文件清单与初始一致（11 个）'
+    Assert-GeneratedAndBackupState -Root $root -Phase 'assets 还原后' -GeneratedPaths @('assets\tasks\MaaEndPatcherLaunchTasks.json', 'assets\resource\MaaEndPatcherLaunchTask.ps1', 'assets\resource\MaaEndPatcherLaunchTask.vbs', 'cache\maaend-patcher-version.json') -ExpectedBackupSuffixes @('-mxu-MaaEnd.json')
+    Assert-True ((-not $dump.Contains('[失败]')) -and (-not $dump.Contains('一键还原存在失败项'))) 'assets 还原后：还原日志无失败项'
+
+    Close-GuiMain -Proc $start.Proc
+    Assert-True ($start.Proc.HasExited) 'assets 场景：GUI 正常退出'
+    $settings = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+    Assert-Equal ([string]$settings.lastRoot) $root 'assets 场景：退出后 lastRoot = 临时 assets fixture 目录'
+    $script:LastScenarioApplyMs = $applyMs
+    $script:LastScenarioRestoreMs = $restoreMs
+    Write-Info ("assets 场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
+}
+
+# 扩展场景 B：仅勾选“解除启动游戏置顶限制”（不改版本、不勾其它功能）。
+# 新摘要规则：Patched=false（teleport/nodes 未就绪），但 LaunchTasks 已启用于是 PartialApplied=true
+# → “补丁状态：已应用（部分功能）”；还原后回到“尚未应用”。
+function Invoke-PartialFeatureScenario {
+    Write-Step '扩展场景 B：仅勾选“解除启动游戏置顶限制”（部分功能摘要）'
+    $base = Join-Path $script:TempBase 'partial'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    Build-Fixture -Root $root -LocalDir $local
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+    Assert-Equal $origFiles.Count 11 '部分功能场景：fixture 含 11 个初始文件'
+    $zipPath = Join-Path $root 'tasks\setting\Zipline.json'
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+    $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
+    $partialApplied = [ordered]@{
+        '版本'         = '版本：v3.6.0-beta.3'
+        '自动更新'     = '自动更新：未禁用（仍会自动更新）'
+        '库存转移'     = '库存转移：未恢复（强制传送）'
+        '库存转移流程' = '库存转移流程：未就绪'
+        '快捷键'       = '快捷键：全局'
+        '启动游戏任务' = '启动游戏任务：已启用（仅网页可选）'
+        '旧版制作兼容' = '旧版制作兼容：未启用'
+        '滑索隐藏选项' = '滑索隐藏选项：未解锁'
+        '连接前等待'   = '连接前等待：12 秒'
+        '补丁状态'     = '补丁状态：已应用（部分功能）'
+    }
+
+    $start = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+    $guiPid = $start.Proc.Id
+    [void]$script:TrackedPids.Add($guiPid)
+    Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) '部分功能场景：启动时出现“用户须知”并已点击确定'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '连接前等待：12 秒') -TimeoutMs 12000 -Message '部分功能场景初始状态加载'
+    $state = Get-MainState -GuiPid $guiPid
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '部分功能初始'
+    Assert-CleanUiState -StateText $state -Phase '部分功能初始'
+
+    $r = Invoke-Driver -DriverArgs @('toggle', $script:TitleMain, '解除启动游戏置顶限制', 'on') -GuiPid $guiPid
+    Write-Info ("toggle: {0}" -f $r)
+    Assert-Contains $r 'TOGGLE|ok|解除启动游戏置顶限制|Off->On|method=uia' '部分功能场景：UIA 仅勾选“解除启动游戏置顶限制”'
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($state.Contains('STATE|CheckBox|解除启动游戏置顶限制|On|')) '部分功能操作后：解除置顶复选框 = On'
+    foreach ($lbl in @('库存转移移除强制传送', '快捷键仅 MaaEnd 前台生效', '兼容旧版简易制作/批量制作', '解锁滑索「始终启用」隐藏选项')) {
+        Assert-True ($state.Contains('STATE|CheckBox|' + $lbl + '|Off|')) ("部分功能操作后：复选框 [{0}] 保持 Off" -f $lbl)
+    }
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) '部分功能操作后：版本下拉保持 公测版（不改版本状态）'
+    Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) '部分功能操作后：连接等待保持 12'
+
+    $applyWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '应用补丁') -GuiPid $guiPid
+    Write-Info ("apply click: {0}" -f $r)
+    Assert-Contains $r 'CLICKED|应用补丁' '部分功能场景：点击“应用补丁”'
+    $applyOk = $false
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($waitSw.ElapsedMilliseconds -lt ($ApplyTimeoutSec * 1000)) {
+        try {
+            $intfNow = Read-JsonFile (Join-Path $root 'interface.json')
+            $nodesNow = Read-JsonFile (Join-Path $root 'resource\pipeline\nodes.json')
+            $launchKeysNow = @($nodesNow.PSObject.Properties | Where-Object { $_.Name -like 'MaaEndPatcher*' })
+            $taskNow = Join-Path $root 'tasks\MaaEndPatcherLaunchTasks.json'
+            if ((Test-Path -LiteralPath $taskNow -PathType Leaf) -and (@($intfNow.import) -contains 'tasks/MaaEndPatcherLaunchTasks.json') -and ($launchKeysNow.Count -eq 4)) {
+                $dNow = Get-MainDump -GuiPid $guiPid
+                if ($dNow.Contains('补丁同步完成') -and $dNow.Contains('补丁状态：已应用（部分功能）')) { $applyOk = $true; break }
+            }
+        } catch { }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $applyOk) {
+        $cd = ''
+        try { $cd = Get-MainDump -GuiPid $guiPid } catch { }
+        throw ("部分功能场景：等待应用补丁完成超时`n最近日志（尾部）：`n{0}" -f (Get-DumpLogText -Dump $cd -TailLines 30))
+    }
+    Add-Pass '部分功能场景：应用补丁完成（仅 launch-order 生效）'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '启动游戏任务：已启用（仅网页可选）', '快捷键：全局', '滑索隐藏选项：未解锁', '连接前等待：12 秒', '补丁状态：已应用（部分功能）', '补丁同步完成') -TimeoutMs 20000 -Message '部分功能场景应用后的标签与日志'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message '部分功能应用结束后按钮恢复可用'
+    $applyMs = [int]$applyWatch.ElapsedMilliseconds
+    Write-Info ("部分功能场景应用完成：{0} ms" -f $applyMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $partialApplied -Phase '部分功能应用后'
+    Assert-PermissionLabel -Phase '部分功能应用后'
+    Assert-True ($state.Contains('STATE|CheckBox|解除启动游戏置顶限制|On|')) '部分功能应用后：解除置顶复选框 = On'
+    Assert-True ($state.Contains('STATE|CheckBox|库存转移移除强制传送|Off|')) '部分功能应用后：库存转移复选框保持 Off'
+    Assert-True ($state.Contains('STATE|CheckBox|快捷键仅 MaaEnd 前台生效|Off|')) '部分功能应用后：快捷键复选框保持 Off'
+    Assert-True ($state.Contains('STATE|CheckBox|解锁滑索「始终启用」隐藏选项|Off|')) '部分功能应用后：滑索复选框保持 Off'
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) '部分功能应用后：版本下拉保持 公测版'
+    Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) '部分功能应用后：连接等待保持 12'
+    Assert-Contains $dump '正在执行补丁动作：--version-status=beta, --launch-order' '部分功能应用日志：动作仅版本状态(跳过)+launch-order+unblock'
+    Assert-Contains $dump '--unblock-files' '  └ 部分功能应用日志含 --unblock-files'
+    Assert-Contains $dump '补丁同步完成。MaaEnd 进程已结束，下次启动时生效。' '部分功能应用日志：补丁同步完成'
+    Assert-True ((-not $dump.Contains('补丁同步校验失败')) -and (-not $dump.Contains('[失败]')) -and (-not $dump.Contains('备份失败'))) '部分功能应用日志无失败项'
+    Assert-Contains $dump '版本状态已是「公测版」' '部分功能应用日志：版本状态已是公测版而跳过'
+    Assert-Contains $dump '已添加可放在任务链任意位置的启动游戏任务' '部分功能应用日志：已添加任务链启动任务'
+    $intf = Read-JsonFile (Join-Path $root 'interface.json')
+    Assert-Equal ([string]$intf.version) 'v3.6.0-beta.3' '部分功能应用后：版本仍为 v3.6.0-beta.3'
+    $imports = @($intf.import | ForEach-Object { [string]$_ })
+    Assert-True ($imports -contains 'tasks/MaaEndPatcherLaunchTasks.json') '部分功能应用后：interface.import 含生成任务'
+    foreach ($imp in $script:OriginalImports) { Assert-True ($imports -contains $imp) ("  └ 保留原始导入：{0}" -f $imp) }
+    Assert-Equal $imports.Count 6 '部分功能应用后：interface.import 仅新增 1 项'
+    $nodes = Read-JsonFile (Join-Path $root 'resource\pipeline\nodes.json')
+    Assert-SequenceEqual -Actual @($nodes.ItemTransfer.next) -Expected @('ItemTransferStart', 'ItemTransferAfterStart') -Message '部分功能应用后：未启用库存转移补丁，nodes.ItemTransfer.next 保持原样'
+    $launchKeys = @($nodes.PSObject.Properties | Where-Object { $_.Name -like 'MaaEndPatcher*' } | ForEach-Object { $_.Name })
+    Assert-Equal $launchKeys.Count 4 '部分功能应用后：nodes 合并 4 个任务链启动 Pipeline 节点'
+    foreach ($k in @('MaaEndPatcherLaunchGamePCStart', 'MaaEndPatcherLaunchGamePCBind', 'MaaEndPatcherLaunchCloudWebStart', 'MaaEndPatcherLaunchCloudWebBind')) { Assert-True ($launchKeys -contains $k) ("  └ nodes 含 {0}" -f $k) }
+    $taskFile = Join-Path $root 'tasks\MaaEndPatcherLaunchTasks.json'
+    Assert-True (Test-Path -LiteralPath $taskFile -PathType Leaf) '部分功能应用后：生成 tasks/MaaEndPatcherLaunchTasks.json'
+    $launch = Read-JsonFile $taskFile
+    Assert-SequenceEqual -Actual @($launch.task | ForEach-Object { [string]$_.name }) -Expected @('PatcherLaunchGamePC', 'PatcherLaunchCloudWeb') -Message '生成任务含 PatcherLaunchGamePC / PatcherLaunchCloudWeb'
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'resource\MaaEndPatcherLaunchTask.ps1') -PathType Leaf) '部分功能应用后：生成 resource/MaaEndPatcherLaunchTask.ps1'
+    Assert-True (Test-Path -LiteralPath (Join-Path $root 'resource\MaaEndPatcherLaunchTask.vbs') -PathType Leaf) '部分功能应用后：生成 resource/MaaEndPatcherLaunchTask.vbs'
+    $expectedAppliedFiles = @((@($origFiles) + @('resource\MaaEndPatcherLaunchTask.ps1', 'resource\MaaEndPatcherLaunchTask.vbs', 'tasks\MaaEndPatcherLaunchTasks.json')) | Sort-Object)
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $expectedAppliedFiles -Message '部分功能应用后：非缓存文件 = 初始 11 + 生成任务 3（仅 launch-order）'
+    $unchanged = @{}
+    foreach ($k in @($snap.Keys)) { if ($k -ne 'interface.json' -and $k -ne 'resource\pipeline\nodes.json') { $unchanged[$k] = $snap[$k] } }
+    Assert-JsonSnapshot -Root $root -Snapshot $unchanged -Phase '部分功能应用后' -What '未参与 launch-order 的 7 个 JSON 未改动（含 config/ItemTransfer）'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '部分功能应用后：Zipline.json 未改动（原 JSONC 字节一致）'
+    $backupDir = Join-Path $root 'cache\maaend-patcher-backup'
+    $backupFiles = @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Assert-True ($backupFiles.Count -gt 0) '部分功能应用后：生成 nodes.json 备份'
+    $unexpectedBackup = @($backupFiles | Where-Object { -not $_.EndsWith('-nodes.json') })
+    Assert-True ($unexpectedBackup.Count -eq 0) '部分功能应用后：备份仅来自 nodes.json（interface 导入追加不单独备份，避免覆盖版本快照）'
+    Assert-True (@($backupFiles | Where-Object { $_.EndsWith('-nodes.json') }).Count -gt 0) '  └ 备份包含 nodes.json'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache\maaend-patcher-version.json'))) '部分功能应用后：未创建版本记录 meta（version-status 跳过）'
+
+    $restoreWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-RestoreDialogFlow -GuiPid $guiPid -TimeoutMs ($RestoreTimeoutSec * 1000)
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '启动游戏任务：未启用', '快捷键：全局', '连接前等待：12 秒', '一键还原完成') -TimeoutMs 20000 -Message '部分功能场景还原后的主窗体状态'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message '部分功能还原结束后按钮恢复可用'
+    $restoreMs = [int]$restoreWatch.ElapsedMilliseconds
+    Write-Info ("部分功能场景一键还原完成：{0} ms" -f $restoreMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '部分功能还原后'
+    Assert-PermissionLabel -Phase '部分功能还原后'
+    Assert-CleanUiState -StateText $state -Phase '部分功能还原后'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase '部分功能还原后' -What '9 个严格 JSON 全部恢复'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '部分功能还原后：Zipline.json 字节一致'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '部分功能还原后：非缓存文件清单与初始一致（11 个）'
+    Assert-GeneratedAndBackupState -Root $root -Phase '部分功能还原后' -ExpectedBackupSuffixes @('-nodes.json')
+    Assert-True ((-not $dump.Contains('[失败]')) -and (-not $dump.Contains('一键还原存在失败项'))) '部分功能还原后：还原日志无失败项'
+    Assert-Contains $dump '已添加可放在任务链任意位置的启动游戏任务' '部分功能还原前日志：曾添加任务链启动任务'
+    Close-GuiMain -Proc $start.Proc
+    Assert-True ($start.Proc.HasExited) '部分功能场景：GUI 正常退出'
+    $settings = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+    Assert-Equal ([string]$settings.lastRoot) $root '部分功能场景：退出后 lastRoot = 临时 fixture 目录'
+    $script:LastScenarioApplyMs = $applyMs
+    $script:LastScenarioRestoreMs = $restoreMs
+    Write-Info ("部分功能场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
 }
 
 # ---------------------------------------------------------------------------
@@ -1105,9 +1547,28 @@ try {
     Assert-GeneratedAbsent -Phase '重启后退出'
     Assert-FixtureRestored -Phase '重启后退出'
 
+    $mainSec = Get-ElapsedSeconds
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'main(release 根布局/全量功能/重启/单实例)'; Assertions = $script:PassCount; Seconds = [math]::Round($mainSec, 1); ApplyMs = $applyMs; RestoreMs = $restoreMs })
+    Write-Step ("主场景通过：{0} 项断言 | {1:0.0}s | 应用 {2}ms | 还原 {3}ms" -f $script:PassCount, $mainSec, $applyMs, $restoreMs)
+
+    # ---- 扩展场景 A：assets/config 布局（F-02） ----
+    $beforeAssets = $script:PassCount
+    $swAssetsScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-AssetsConfigScenario
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'assets-config(assets 布局/F-02)'; Assertions = ($script:PassCount - $beforeAssets); Seconds = [math]::Round($swAssetsScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs })
+
+    # ---- 扩展场景 B：仅 launch-order 的部分功能摘要 ----
+    $beforePartial = $script:PassCount
+    $swPartialScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-PartialFeatureScenario
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'partial(仅 launch-order 部分功能摘要)'; Assertions = ($script:PassCount - $beforePartial); Seconds = [math]::Round($swPartialScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs })
+
     $totalSec = Get-ElapsedSeconds
-    Write-Step '全部阶段通过'
-    Write-Host ("[OK] 真实 GUI 端到端回归通过：{0} 项断言 | 总耗时 {1:0.0}s | 应用 {2}ms | 还原 {3}ms | 工具目录模式 {4}" -f $script:PassCount, $totalSec, $applyMs, $restoreMs, $script:ToolHomeMode)
+    Write-Step '全部场景通过'
+    foreach ($stat in $script:ScenarioStats) {
+        Write-Host ("[SUMMARY] {0} | {1} 项断言 | {2:0.0}s | 应用 {3}ms | 还原 {4}ms" -f $stat.Name, $stat.Assertions, $stat.Seconds, $stat.ApplyMs, $stat.RestoreMs)
+    }
+    Write-Host ("[OK] 真实 GUI 端到端回归通过：{0} 项断言 | {1} 个场景 | 总耗时 {2:0.0}s | 工具目录模式 {3}" -f $script:PassCount, $script:ScenarioStats.Count, $totalSec, $script:ToolHomeMode)
     $script:Success = $true
 } catch {
     $script:ExitCode = 1

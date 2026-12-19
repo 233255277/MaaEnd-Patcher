@@ -1327,7 +1327,17 @@ test('参数校验：未知参数/多目录/同一功能同时应用和撤销/�
   assert.equal(runCli([root, '--auto-update', '--revert-auto-update'], { logger: makeLogger() }), 1);
   assert.equal(runCli([root, '--all', '--revert-launch-order'], { logger: makeLogger() }), 1);
   assert.equal(runCli([path.join(root, 'missing-dir')], { logger: makeLogger() }), 1);
-  assert.equal(runCli(['--help'], { logger: makeLogger() }), 0);
+  for (const helpArg of ['--help', '-h', '/?']) {
+    const helpLogger = makeLogger();
+    assert.equal(runCli([helpArg], { logger: helpLogger }), 0);
+    const helpText = closeLogs(helpLogger);
+    assert.match(helpText, /帮助: --help \/ -h \/ \?/);
+    assert.match(helpText, /一键还原: --restore-all/);
+    assert.match(helpText, /不能与其它功能参数同时使用/);
+  }
+  const restoreConflictLogger = makeLogger();
+  assert.equal(runCli([root, '--restore-all', '--teleport'], { logger: restoreConflictLogger }), 1);
+  assert.match(closeLogs(restoreConflictLogger), /--restore-all 不能与其它功能参数同时使用/);
   // 失败的参数校验不应修改文件
   assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
 });

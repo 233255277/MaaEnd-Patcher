@@ -496,6 +496,36 @@ test('validateChannel 与 parseArgs 仅接受 stable/beta，留空自动，多�
   assert.throws(() => parseArgs('not-an-array'), TypeError);
 });
 
+test('CLI --help/-h//? 返回用法且不请求网络；入口级参数错误也不回显 CDK', (t) => {
+  const stub = createFetchStub(t, {});
+  for (const arg of ['--help', '-h', '/?']) {
+    const result = stub.runCli([arg]);
+    assert.equal(result.status, 0, `${arg}: ${result.stderr}`);
+    assert.equal(result.stderr, '');
+    assert.match(result.stdout, /用法:/);
+    assert.match(result.stdout, /--cdk/);
+    assert.match(result.stdout, /帮助:/);
+  }
+  assert.deepEqual(stub.calls(), []);
+  assert.deepEqual(parseArgs(['--help']), { help: true });
+  assert.deepEqual(parseArgs(['-h']), { help: true });
+  assert.deepEqual(parseArgs(['/?']), { help: true });
+
+  const secret = 'ENTRY-REDACT-CDK-123';
+  let result = stub.runCli(['--cdk', secret, '--unknown-flag']);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /未知参数/);
+  assert.ok(!result.stderr.includes(secret), '入口级未知参数错误不得回显 CDK');
+
+  result = stub.runCli(['--cdk=' + secret, 'stable', 'extra', 'extra2']);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /参数过多/);
+  assert.ok(!result.stderr.includes(secret), '入口级参数过多错误不得回显 CDK');
+  assert.deepEqual(stub.calls(), []);
+});
+
 test('CLI 成功时 stdout 只有约定字段的 JSON（本地 fetch 桩）', (t) => {
   const root = makeTempDir(t);
   writeInterface(root, { version: '1.0.0-custom.7' });
