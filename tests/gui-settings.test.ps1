@@ -47,6 +47,40 @@ $patchStatusFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Lang
 if (-not $patchStatusFn -or $patchStatusFn.Extent.Text.IndexOf('PartialApplied') -lt 0) { throw 'Get-PatchStatus must compute PartialApplied' }
 if ($patchStatusFn.Extent.Text.IndexOf('ConnectDelayConfigured') -lt 0) { throw 'Get-PatchStatus lost ConnectDelayConfigured' }
 
+# v0.2.3：N-01 名称优先跨目录；N-02 ConnectDelayApplied；N-05 删除死分支；Stop-MaaEndProcess 对不可读 Path 不能静默忽略。
+$mxuFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-MxuConfigFileForRoot' }, $true)
+if (-not $mxuFn) { throw 'Missing Get-MxuConfigFileForRoot' }
+$mxuText = $mxuFn.Extent.Text
+$nameLoopIndex = $mxuText.IndexOf('foreach ($name in $names)')
+$dirLoopIndex = $mxuText.IndexOf('foreach ($dir in @($Root, $assetRoot))')
+if ($nameLoopIndex -lt 0 -or $dirLoopIndex -lt 0 -or $nameLoopIndex -ge $dirLoopIndex) { throw 'Get-MxuConfigFileForRoot must prioritize config names across directories (name loop outside dir loop)' }
+if ($guiText -match '\$needsPatch') { throw 'Dead $needsPatch branch is still present in GUI script' }
+$syncFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Sync-PatchState' }, $true)
+if (-not $syncFn) { throw 'Missing Sync-PatchState' }
+$syncText = $syncFn.Extent.Text
+if ($syncText.IndexOf("'--unblock-files'") -lt 0) { throw 'Sync-PatchState must keep appending --unblock-files' }
+if ($syncText.IndexOf('当前补丁状态与开关一致') -ge 0) { throw 'Unreachable needsPatch log branch should be removed' }
+if ($patchStatusFn.Extent.Text.IndexOf('ConnectDelayApplied') -lt 0) { throw 'Get-PatchStatus must compute ConnectDelayApplied' }
+$oneClickFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-OneClickRestore' }, $true)
+if (-not $oneClickFn) { throw 'Missing Invoke-OneClickRestore' }
+$oneClickText = $oneClickFn.Extent.Text
+if ($oneClickText.IndexOf('Test-HasAppliedPatch') -lt 0) { throw 'Invoke-OneClickRestore must use Test-HasAppliedPatch' }
+if ($oneClickText.IndexOf('ConnectDelayConfigured') -ge 0) { throw 'Invoke-OneClickRestore must not use bare ConnectDelayConfigured' }
+$hasAppliedFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-HasAppliedPatch' }, $true)
+if (-not $hasAppliedFn) { throw 'Missing Test-HasAppliedPatch' }
+if ($hasAppliedFn.Extent.Text.IndexOf('ConnectDelayApplied') -lt 0 -or $hasAppliedFn.Extent.Text.IndexOf('ConnectDelayConfigured') -ge 0) { throw 'Test-HasAppliedPatch must use ConnectDelayApplied (not ConnectDelayConfigured)' }
+$stopFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Stop-MaaEndProcess' }, $true)
+if (-not $stopFn) { throw 'Missing Stop-MaaEndProcess' }
+$stopText = $stopFn.Extent.Text
+if ($stopText.IndexOf('Get-MaaEndProcessCandidates') -lt 0) { throw 'Stop-MaaEndProcess must classify processes via Get-MaaEndProcessCandidates' }
+$unknownIndex = $stopText.IndexOf('$unknownPathProcesses')
+$targetsIndex = $stopText.IndexOf('$targets.Count -eq 0')
+if ($unknownIndex -lt 0) { throw 'Stop-MaaEndProcess must detect unreadable-path same-name processes' }
+if ($targetsIndex -lt 0 -or $unknownIndex -ge $targetsIndex) { throw 'Stop-MaaEndProcess must handle unreadable-path processes before the no-target early return' }
+if ($stopText.IndexOf('无法读取其路径') -lt 0 -or $stopText.IndexOf('已中止操作') -lt 0) { throw 'Stop-MaaEndProcess must log unreadable-path abort' }
+if ($stopText.IndexOf("'进程占用'") -lt 0) { throw 'Stop-MaaEndProcess must prompt the user about unreadable-path processes' }
+if ($stopText -match '\$_\.Path\s+-and') { throw 'Stop-MaaEndProcess must not silently filter processes on missing Path' }
+
 $names = @(
     'Normalize-RootPath', 'Get-PatcherSettingsPath', 'Read-PatcherSettings', 'Write-PatcherSettings',
     'Get-SavedRootInfo', 'Save-RootPath', 'Test-DirectoryPath', 'Test-FilePath', 'Find-InterfacePath',
@@ -54,7 +88,9 @@ $names = @(
     'Get-MxuConfigFileForRoot', 'Get-CdkForRoot', 'Save-CdkForRoot', 'Clear-StoredCdkForRoot',
     'Write-CacheBlockLog', 'Get-CacheBlockKey', 'ConvertTo-CacheBlockMap', 'Get-CacheBlockState',
     'Set-CacheBlockState', 'Clear-CacheBlockState', 'Sync-BlockStateForRoot', 'Get-AutoBlockDecision',
-    'ConvertTo-NormalizedImportPath', 'Test-ImportContains', 'Get-PatchStatus', 'Get-PatchSummaryDisplay'
+    'ConvertTo-NormalizedImportPath', 'Test-ImportContains', 'Get-PatchStatus', 'Get-PatchSummaryDisplay',
+    'Get-ConnectDelayFieldInfo', 'Test-ConnectDelayChangedFromBackup', 'Test-HasAppliedPatch',
+    'Get-ProcessPathOrEmpty', 'Get-MaaEndProcessCandidates', 'Get-NormalizedRootPrefix', 'Test-PathUnderRoot'
 )
 foreach ($name in $names) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -291,7 +327,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $assetsRoot 'cache\maaend-patcher-backup\1000-mxu.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
     if ((Get-PatchStatus -Root $assetsRoot).LocalHotkey -ne '仅前台（原生默认）') { throw 'mxu.json backup should not mark mxu-MaaEnd.json config as patched' }
     # 实际 cfg basename（mxu-MaaEnd.json）的备份含 globalEnabled=true 原值 → 视为本工具已应用。
-    [IO.File]::WriteAllText((Join-Path $assetsRoot 'cache\maaend-patcher-backup\1001-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $assetsRoot 'cache\maaend-patcher-backup\1001-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
     if ((Get-PatchStatus -Root $assetsRoot).LocalHotkey -ne '仅前台（已应用）') { throw 'mxu-MaaEnd.json backup should mark assets/config mxu-MaaEnd.json config as patched' }
 
     # 根目录 config/mxu.json 布局：同样按实际 cfg basename 匹配备份（mxu.json 与 mxu-MaaEnd.json 互不混用）。
@@ -305,7 +341,7 @@ try {
     if ($s.LocalHotkey -ne '仅前台（原生默认）') { throw 'mxu.json without a matching backup should be native-default' }
     [IO.File]::WriteAllText((Join-Path $legacyRoot 'cache\maaend-patcher-backup\2000-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
     if ((Get-PatchStatus -Root $legacyRoot).LocalHotkey -ne '仅前台（原生默认）') { throw 'mxu-MaaEnd.json backup should not mark mxu.json config as patched' }
-    [IO.File]::WriteAllText((Join-Path $legacyRoot 'cache\maaend-patcher-backup\2001-mxu.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $legacyRoot 'cache\maaend-patcher-backup\2001-mxu.json'), '{"settings":{"preActionConnectDelaySec":7,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
     if ((Get-PatchStatus -Root $legacyRoot).LocalHotkey -ne '仅前台（已应用）') { throw 'mxu.json backup should mark mxu.json config as patched' }
 
     # 无 MXU 配置时保持原有默认值（不因 assets 逻辑回归）。
@@ -339,9 +375,10 @@ try {
     if ($s.Patched -or $s.PartialApplied) { throw 'ConnectDelayConfigured and native-default hotkey alone must not count as applied' }
 
     # 仅 LocalHotkey 已应用（存在 globalEnabled=true 的原始备份）→ PartialApplied，但 Patched 仍 false。
-    [IO.File]::WriteAllText((Join-Path $summaryDelay 'cache\maaend-patcher-backup\3000-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $summaryDelay 'cache\maaend-patcher-backup\3000-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
     $s = Get-PatchStatus -Root $summaryDelay
     if ($s.LocalHotkey -ne '仅前台（已应用）') { throw "hotkey-only fixture: LocalHotkey should be 已应用, got $($s.LocalHotkey)" }
+    if ($s.ConnectDelayApplied) { throw 'hotkey-only fixture: backup delay equals current => ConnectDelayApplied must stay false' }
     if ($s.Patched -or -not $s.PartialApplied) { throw 'hotkey-only fixture should be PartialApplied but not Patched' }
     $d = Get-PatchSummaryDisplay -Status $s
     if ($d.Text -ne '补丁状态：已应用（部分功能）' -or $d.ColorName -ne 'DarkOrange') { throw "hotkey-only summary wrong: $($d.Text)/$($d.ColorName)" }
@@ -432,10 +469,183 @@ try {
     $d = Get-PatchSummaryDisplay -Status ([ordered]@{ Patched = $false; PartialApplied = $false })
     if ($d.Text -ne '补丁状态：尚未应用' -or $d.ColorName -ne 'Firebrick') { throw 'summary fallback should be 尚未应用/Firebrick' }
 
+    # ===== N-01：混合配置布局按名称优先跨目录（root mxu-MaaEnd → assets mxu-MaaEnd → root mxu.json → assets mxu.json） =====
+    $mixedCfg = Join-Path $tmp 'MaaEndMixedConfig'
+    New-Item -ItemType Directory -Path (Join-Path $mixedCfg 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $mixedCfg 'assets\config') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $mixedCfg 'assets\interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg 'config\mxu.json'), '{"settings":{"preActionConnectDelaySec":7,"mirrorChyan":{"cdk":"ROOT-MXU-JSON-SHOULD-NOT-WIN"}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg 'assets\config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true},"mirrorChyan":{"cdkEncrypted":"GR0GeW4HD2ZgUFN2"}}}', $utf8NoBom)
+    $found = Get-MxuConfigFileForRoot -Root $mixedCfg -ProjectName 'MaaEnd'
+    $expectedCfg = [IO.Path]::GetFullPath((Join-Path $mixedCfg 'assets\config\mxu-MaaEnd.json'))
+    if (-not $found -or -not [string]::Equals([IO.Path]::GetFullPath($found), $expectedCfg, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "N-01 mixed layout: expected assets/config/mxu-MaaEnd.json, got $found"
+    }
+    $s = Get-PatchStatus -Root $mixedCfg
+    if (-not $s.MxuConfigPresent -or [int]$s.ConnectDelay -ne 12) { throw "N-01 mixed layout: ConnectDelay should come from assets mxu-MaaEnd.json (12), got $($s.ConnectDelay)" }
+    $cdk = Get-CdkForRoot -Root $mixedCfg
+    if ($cdk.Cdk -ne 'TEST-CDK-123' -or $cdk.Source -ne 'mxu') { throw "N-01 mixed layout: CDK should come from the same winning config, got $($cdk.Source)/$($cdk.Cdk)" }
+
+    # 同名时 root 优先于 assets：root/config/mxu-MaaEnd.json 胜过 assets/config/mxu-MaaEnd.json、root/config/mxu.json 与 assets/config/mxu.json。
+    $mixedCfg2 = Join-Path $tmp 'MaaEndMixedConfigNamePriority'
+    New-Item -ItemType Directory -Path (Join-Path $mixedCfg2 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $mixedCfg2 'assets\config') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $mixedCfg2 'assets\interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg2 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":6}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg2 'assets\config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg2 'config\mxu.json'), '{"settings":{"preActionConnectDelaySec":7}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg2 'assets\config\mxu.json'), '{"settings":{"preActionConnectDelaySec":9}}', $utf8NoBom)
+    $found = Get-MxuConfigFileForRoot -Root $mixedCfg2 -ProjectName 'MaaEnd'
+    $expectedCfg = [IO.Path]::GetFullPath((Join-Path $mixedCfg2 'config\mxu-MaaEnd.json'))
+    if (-not $found -or -not [string]::Equals([IO.Path]::GetFullPath($found), $expectedCfg, [StringComparison]::OrdinalIgnoreCase)) { throw "N-01 name priority: expected root/config/mxu-MaaEnd.json, got $found" }
+    $s = Get-PatchStatus -Root $mixedCfg2
+    if ([int]$s.ConnectDelay -ne 6) { throw "N-01 name priority: ConnectDelay should be 6 from root mxu-MaaEnd.json, got $($s.ConnectDelay)" }
+
+    # 无 mxu-MaaEnd.json 时，root/config/mxu.json 优先于 assets/config/mxu.json。
+    $mixedCfg3 = Join-Path $tmp 'MaaEndMixedConfigJsonRoot'
+    New-Item -ItemType Directory -Path (Join-Path $mixedCfg3 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $mixedCfg3 'assets\config') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $mixedCfg3 'assets\interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg3 'config\mxu.json'), '{"settings":{"preActionConnectDelaySec":7}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $mixedCfg3 'assets\config\mxu.json'), '{"settings":{"preActionConnectDelaySec":9}}', $utf8NoBom)
+    $found = Get-MxuConfigFileForRoot -Root $mixedCfg3 -ProjectName 'MaaEnd'
+    $expectedCfg = [IO.Path]::GetFullPath((Join-Path $mixedCfg3 'config\mxu.json'))
+    if (-not $found -or -not [string]::Equals([IO.Path]::GetFullPath($found), $expectedCfg, [StringComparison]::OrdinalIgnoreCase)) { throw "N-01 mxu.json dir priority: expected root/config/mxu.json, got $found" }
+    if ([int](Get-PatchStatus -Root $mixedCfg3).ConnectDelay -ne 7) { throw 'N-01 mxu.json dir priority: ConnectDelay should be 7' }
+
+    # root 单配置 / assets 单配置行为不变。
+    $rootOnlyCfg = Join-Path $tmp 'MaaEndRootOnlyConfig'
+    New-Item -ItemType Directory -Path (Join-Path $rootOnlyCfg 'config') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $rootOnlyCfg 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $rootOnlyCfg 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":8}}', $utf8NoBom)
+    $found = Get-MxuConfigFileForRoot -Root $rootOnlyCfg -ProjectName 'MaaEnd'
+    if (-not $found -or -not [string]::Equals([IO.Path]::GetFullPath($found), [IO.Path]::GetFullPath((Join-Path $rootOnlyCfg 'config\mxu-MaaEnd.json')), [StringComparison]::OrdinalIgnoreCase)) { throw "N-01 root-only config lookup changed: $found" }
+    if ([int](Get-PatchStatus -Root $rootOnlyCfg).ConnectDelay -ne 8) { throw 'N-01 root-only ConnectDelay should be 8' }
+
+    $assetsOnlyCfg = Join-Path $tmp 'MaaEndAssetsOnlyConfig'
+    New-Item -ItemType Directory -Path (Join-Path $assetsOnlyCfg 'assets\config') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $assetsOnlyCfg 'assets\interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $assetsOnlyCfg 'assets\config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12}}', $utf8NoBom)
+    $found = Get-MxuConfigFileForRoot -Root $assetsOnlyCfg -ProjectName 'MaaEnd'
+    if (-not $found -or -not [string]::Equals([IO.Path]::GetFullPath($found), [IO.Path]::GetFullPath((Join-Path $assetsOnlyCfg 'assets\config\mxu-MaaEnd.json')), [StringComparison]::OrdinalIgnoreCase)) { throw "N-01 assets-only config lookup changed: $found" }
+    if ([int](Get-PatchStatus -Root $assetsOnlyCfg).ConnectDelay -ne 12) { throw 'N-01 assets-only ConnectDelay should be 12' }
+
+    # ===== N-02：delay-only 不算已应用；delay 经工具改过（备份可证）才计入 PartialApplied / 一键还原 =====
+    # (a) 仅 MXU 原有 delay=12、无备份 → 尚未应用；一键还原 hasApplied 不因它触发。
+    $delayOnlyRoot = Join-Path $tmp 'MaaEndDelayOnly'
+    New-Item -ItemType Directory -Path (Join-Path $delayOnlyRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $delayOnlyRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $delayOnlyRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayOnlyRoot 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delayOnlyRoot
+    if (-not $s.MxuConfigPresent -or [int]$s.ConnectDelay -ne 12 -or -not $s.ConnectDelayConfigured) { throw 'N-02 delay-only: config should be detected with delay 12' }
+    if ($s.ConnectDelayApplied) { throw 'N-02 delay-only: no backup => ConnectDelayApplied must be false' }
+    if ($s.Patched -or $s.PartialApplied) { throw 'N-02 delay-only: no backup => must not be applied' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：尚未应用') { throw 'N-02 delay-only: summary must be 尚未应用' }
+    if (Test-HasAppliedPatch -Status $s) { throw 'N-02 delay-only: one-click restore hasApplied must not trigger on pre-existing delay' }
+
+    # (b) delay 12→10，且最早备份含原值 12 → ConnectDelayApplied=true → 已应用（部分功能）；一键还原可触发。
+    $delayAppliedRoot = Join-Path $tmp 'MaaEndDelayApplied'
+    New-Item -ItemType Directory -Path (Join-Path $delayAppliedRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $delayAppliedRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $delayAppliedRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayAppliedRoot 'cache\maaend-patcher-backup\1700000000000-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayAppliedRoot 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":10,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delayAppliedRoot
+    if ([int]$s.ConnectDelay -ne 10 -or -not $s.ConnectDelayConfigured) { throw 'N-02 delay-applied: current delay should be 10' }
+    if (-not $s.ConnectDelayApplied) { throw 'N-02 delay-applied: backup delay 12 vs current 10 => ConnectDelayApplied must be true' }
+    if ($s.Patched -or -not $s.PartialApplied) { throw 'N-02 delay-applied: should be PartialApplied but not Patched' }
+    $d = Get-PatchSummaryDisplay -Status $s
+    if ($d.Text -ne '补丁状态：已应用（部分功能）' -or $d.ColorName -ne 'DarkOrange') { throw "N-02 delay-applied summary wrong: $($d.Text)/$($d.ColorName)" }
+    if (-not (Test-HasAppliedPatch -Status $s)) { throw 'N-02 delay-applied: one-click restore hasApplied should be true' }
+
+    # (c) 还原回 12（最早备份仍为 12，之后可能又有 10 的备份）→ 尚未应用，一键还原不再因 delay 触发。
+    [IO.File]::WriteAllText((Join-Path $delayAppliedRoot 'cache\maaend-patcher-backup\1700000005000-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":10,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayAppliedRoot 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delayAppliedRoot
+    if ($s.ConnectDelayApplied) { throw 'N-02 restored: earliest backup delay equals current => ConnectDelayApplied must be false' }
+    if ($s.Patched -or $s.PartialApplied) { throw 'N-02 restored: should be neither Patched nor PartialApplied' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：尚未应用') { throw 'N-02 restored: summary must be 尚未应用' }
+    if (Test-HasAppliedPatch -Status $s) { throw 'N-02 restored: one-click restore hasApplied should be false' }
+
+    # (d) 备份与当前 delay 相同（例如仅为快捷键补丁做的备份）→ ConnectDelayApplied=false，不额外贡献 PartialApplied。
+    $delaySameRoot = Join-Path $tmp 'MaaEndDelaySameBackup'
+    New-Item -ItemType Directory -Path (Join-Path $delaySameRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $delaySameRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $delaySameRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delaySameRoot 'cache\maaend-patcher-backup\1600000000000-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delaySameRoot 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delaySameRoot
+    if ($s.ConnectDelayApplied -or $s.PartialApplied) { throw 'N-02 same delay backup must not mark delay/hotkey applied' }
+
+    # (e) 字段“有无”不同：原配置有 delay=12，工具改回默认（当前无字段/5 秒）→ 视为改过 → 部分功能；反向（备份无字段，当前 10）也成立。
+    $delayRemovedRoot = Join-Path $tmp 'MaaEndDelayRemoved'
+    New-Item -ItemType Directory -Path (Join-Path $delayRemovedRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $delayRemovedRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $delayRemovedRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayRemovedRoot 'cache\maaend-patcher-backup\1500000000000-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayRemovedRoot 'config\mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delayRemovedRoot
+    if (-not $s.ConnectDelayApplied -or $s.Patched -or -not $s.PartialApplied) { throw 'N-02 field removed: backup has field vs current absent => ConnectDelayApplied/PartialApplied true' }
+    if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已应用（部分功能）') { throw 'N-02 field removed: summary should be 已应用（部分功能）' }
+
+    $delayAddedRoot = Join-Path $tmp 'MaaEndDelayAdded'
+    New-Item -ItemType Directory -Path (Join-Path $delayAddedRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $delayAddedRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $delayAddedRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayAddedRoot 'cache\maaend-patcher-backup\1400000000000-mxu-MaaEnd.json'), '{"settings":{"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayAddedRoot 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":10,"hotkeys":{"globalEnabled":true}}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delayAddedRoot
+    if (-not $s.ConnectDelayApplied -or $s.Patched -or -not $s.PartialApplied) { throw 'N-02 field added: backup lacks field vs current 10 => ConnectDelayApplied/PartialApplied true' }
+
+    # (f) 最早备份损坏/无 settings 时跳过，使用最早的“有效 cfg 备份”。
+    $delayCorruptRoot = Join-Path $tmp 'MaaEndDelayCorruptFirstBackup'
+    New-Item -ItemType Directory -Path (Join-Path $delayCorruptRoot 'config') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $delayCorruptRoot 'cache\maaend-patcher-backup') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $delayCorruptRoot 'interface.json'), '{"name":"MaaEnd","version":"v3.6.0-beta.3"}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayCorruptRoot 'cache\maaend-patcher-backup\1300000000000-mxu-MaaEnd.json'), '{not-valid-json', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayCorruptRoot 'cache\maaend-patcher-backup\1300000000001-mxu-MaaEnd.json'), '{"version":1}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayCorruptRoot 'cache\maaend-patcher-backup\1300000000002-mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":12}}', $utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $delayCorruptRoot 'config\mxu-MaaEnd.json'), '{"settings":{"preActionConnectDelaySec":10}}', $utf8NoBom)
+    $s = Get-PatchStatus -Root $delayCorruptRoot
+    if (-not $s.ConnectDelayApplied -or -not $s.PartialApplied) { throw 'N-02 corrupt/valueless earlier backups: should use earliest valid cfg backup (delay 12) => applied' }
+
+    # 全量/初始/资产场景保持：全量 custom+teleport+nodes 仍 Patched（已是最新），且无 MXU 配置不会误报 delay。
+    $fullAfter = Get-PatchStatus -Root $summaryFull
+    if (-not $fullAfter.Patched -or (Get-PatchSummaryDisplay -Status $fullAfter).Text -ne '补丁状态：已是最新') { throw 'N-02 regression: full fixture must remain 已是最新' }
+    if ($fullAfter.ConnectDelayApplied) { throw 'N-02 full fixture without MXU config should not report ConnectDelayApplied' }
+    if ((Get-PatchStatus -Root $summaryClean).ConnectDelayApplied -or (Get-PatchSummaryDisplay -Status (Get-PatchStatus -Root $summaryClean)).Text -ne '补丁状态：尚未应用') { throw 'N-02 regression: clean fixture must remain 尚未应用' }
+
+    # ===== Stop-MaaEndProcess 逻辑：Path 为空/不可读的同名进程不能静默忽略；正常 Path 可读的 dummy 仍归入 Targets =====
+    $procRoot = Join-Path $tmp 'MaaEndProcessRoot'
+    New-Item -ItemType Directory -Path $procRoot -Force | Out-Null
+    $procRootPrefix = Get-NormalizedRootPrefix -Root $procRoot
+    if (-not $procRootPrefix) { throw 'Get-NormalizedRootPrefix failed for process test root' }
+    $throwingPath = [pscustomobject]@{ ProcessName = 'MaaEnd-Unreadable'; Id = 9104 }
+    $throwingPath | Add-Member -MemberType ScriptProperty -Name Path -Value { throw 'Access denied' }
+    $fakeProcesses = @(
+        [pscustomobject]@{ ProcessName = 'MaaEnd'; Id = 9101; Path = (Join-Path $procRoot 'MaaEnd.exe') },
+        [pscustomobject]@{ ProcessName = 'MaaEnd'; Id = 9102; Path = $null },
+        [pscustomobject]@{ ProcessName = 'MXU'; Id = 9103; Path = '' },
+        $throwingPath,
+        [pscustomobject]@{ ProcessName = 'MaaEnd'; Id = 9105; Path = (Join-Path $tmp 'OtherMaaEnd\MaaEnd.exe') },
+        [pscustomobject]@{ ProcessName = 'notepad'; Id = 9106; Path = (Join-Path $procRoot 'notepad.exe') }
+    )
+    $candidates = Get-MaaEndProcessCandidates -RootPrefix $procRootPrefix -Processes $fakeProcesses
+    $targetIds = @($candidates.Targets | ForEach-Object { [int]$_.Id })
+    $unknownIds = @($candidates.UnknownPath | ForEach-Object { [int]$_.Id })
+    if ($targetIds.Count -ne 1 -or $targetIds[0] -ne 9101) { throw "Process candidates: Targets should be [9101], got [$($targetIds -join ',')]" }
+    if ($unknownIds.Count -ne 3 -or ($unknownIds -notcontains 9102) -or ($unknownIds -notcontains 9103) -or ($unknownIds -notcontains 9104)) { throw "Process candidates: UnknownPath should be [9102,9103,9104], got [$($unknownIds -join ',')]" }
+    if (($targetIds -contains 9105) -or ($targetIds -contains 9106) -or ($unknownIds -contains 9105) -or ($unknownIds -contains 9106)) { throw 'Process candidates: other-root/unrelated processes must be ignored' }
+    if ((Get-ProcessPathOrEmpty -Process ([pscustomobject]@{ Path = ' C:\x\MaaEnd.exe ' })) -ne 'C:\x\MaaEnd.exe') { throw 'Get-ProcessPathOrEmpty should trim a readable path' }
+    if ((Get-ProcessPathOrEmpty -Process $throwingPath) -ne '') { throw 'Get-ProcessPathOrEmpty should return empty for unreadable Path (no throw)' }
+    if ((Get-ProcessPathOrEmpty -Process $null) -ne '') { throw 'Get-ProcessPathOrEmpty should return empty for null process' }
+
     Write-Output '[OK] GUI settings: lastRoot round-trip and official-compatible CDK storage'
     Write-Output '[OK] GUI settings: per-root cache-block persistence (auto/manual, restart, multi-root, save failures)'
     Write-Output '[OK] GUI settings: assets/config status, actual cfg basename hotkey backup, CDK tooltip/dead-code checks'
     Write-Output '[OK] GUI settings: three-level patch summary (Patched / PartialApplied / not applied) and Start-MaaEndApp stop-before-sync'
+    Write-Output '[OK] GUI settings: N-01 mixed config priority, N-02 ConnectDelayApplied/one-click, N-05 dead branch, unreadable-path process guard'
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }
     if ($null -eq $originalAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $originalAppData }

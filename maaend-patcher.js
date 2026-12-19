@@ -1771,13 +1771,6 @@ class Patcher {
     return true;
   }
 
-  interfaceHasImport(importPath) {
-    const { data } = this.getInterfaceData();
-    if (!data || !Array.isArray(data.import)) return false;
-    const target = normalizeImportPath(importPath).toLowerCase();
-    return data.import.some((item) => normalizeImportPath(item).toLowerCase() === target);
-  }
-
   installPipelineNodes(nodes, separateFileName) {
     const nodesFile = this.getNodesFile();
     if (nodesFile) {
@@ -3065,7 +3058,7 @@ function printUsage(logger = log) {
   logger.info(
     [
       '用法: runtime\\node.exe maaend-patcher.js [MaaEnd安装目录] [功能参数...]',
-      '帮助: --help / -h / ?（也支持 /?）',
+      '帮助: --help / -h / /?',
       '应用: --auto-update  --teleport  --local-hotkey  --launch-order  --legacy-crafting  --zipline-always  --unblock-files  --all',
       '版本状态: --version-status <stable|beta|debug>（正式版/公测版/调试版），不能与 --auto-update 同用',
       '隐藏设置: --connect-delay <0-60>（MXU 连接前稳定等待秒数，默认 5；5 会移除覆盖值）',

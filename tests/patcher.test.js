@@ -1331,7 +1331,7 @@ test('参数校验：未知参数/多目录/同一功能同时应用和撤销/�
     const helpLogger = makeLogger();
     assert.equal(runCli([helpArg], { logger: helpLogger }), 0);
     const helpText = closeLogs(helpLogger);
-    assert.match(helpText, /帮助: --help \/ -h \/ \?/);
+    assert.match(helpText, /帮助: --help \/ -h \/ \/\?/);
     assert.match(helpText, /一键还原: --restore-all/);
     assert.match(helpText, /不能与其它功能参数同时使用/);
   }

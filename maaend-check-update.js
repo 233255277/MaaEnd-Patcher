@@ -775,8 +775,13 @@ function extractCdkForRedaction(argv) {
   let cdk = '';
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i]);
-    if (arg === '--cdk' && i + 1 < argv.length) cdk = String(argv[++i] || '');
-    else if (arg.startsWith('--cdk=')) cdk = arg.slice('--cdk='.length);
+    if (arg === '--cdk' && i + 1 < argv.length) {
+      cdk = String(argv[++i] || '');
+      continue;
+    }
+    // 也覆盖拼写错误：--cdk:<secret>、-cdk=<secret>、--cdk<secret>。
+    const match = arg.match(/^--?cdk(?:\s*[:=]\s*|)(.+)$/i);
+    if (match) cdk = match[1];
   }
   return cdk;
 }

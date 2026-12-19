@@ -523,6 +523,17 @@ test('CLI --help/-h//? 返回用法且不请求网络；入口级参数错误也
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /参数过多/);
   assert.ok(!result.stderr.includes(secret), '入口级参数过多错误不得回显 CDK');
+  for (const typoArgs of [
+    ['--cdk:' + secret, '--unknown-flag'],
+    ['-cdk=' + secret, '--unknown-flag'],
+    ['--cdk' + secret, '--unknown-flag'],
+  ]) {
+    const typoResult = stub.runCli(typoArgs);
+    assert.equal(typoResult.status, 1, typoArgs.join(' '));
+    assert.equal(typoResult.stdout, '');
+    assert.match(typoResult.stderr, /未知参数/);
+    assert.ok(!typoResult.stderr.includes(secret), `拼写错误参数不得回显 CDK: ${typoArgs[0]}`);
+  }
   assert.deepEqual(stub.calls(), []);
 });
 

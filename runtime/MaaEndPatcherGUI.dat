@@ -145,13 +145,47 @@ function Get-MxuConfigFileForRoot {
     $interfacePath = Find-InterfacePath -Root $Root
     $assetRoot = if ($interfacePath) { Split-Path -Parent $interfacePath } else { $Root }
     $names = @("mxu-$ProjectName.json", 'mxu-MaaEnd.json', 'mxu.json') | Select-Object -Unique
-    foreach ($dir in @($Root, $assetRoot)) {
-        foreach ($name in $names) {
+    # 名称优先、跨目录：root mxu-<name> → assets mxu-<name> → root mxu.json → assets mxu.json。
+    # 与核心 getHotkeyConfigFile 的候选顺序一致，避免 root/config/mxu.json 抢过 assets/config/mxu-MaaEnd.json。
+    foreach ($name in $names) {
+        foreach ($dir in @($Root, $assetRoot)) {
             $candidate = Join-Path $dir "config\$name"
             if (Test-FilePath $candidate) { return $candidate }
         }
     }
     return $null
+}
+
+function Get-ConnectDelayFieldInfo {
+    # 提取 MXU 配置中 preActionConnectDelaySec 的“有无/有效值”信息：0–60 的整数才算有效值。
+    param($Config)
+    $info = @{ HasField = $false; Valid = $false; Value = $null; Raw = '' }
+    if (-not $Config -or -not $Config.settings) { return $info }
+    $property = $Config.settings.PSObject.Properties['preActionConnectDelaySec']
+    if (-not $property) { return $info }
+    $info.HasField = $true
+    $raw = [string]$property.Value
+    $info.Raw = $raw
+    $parsed = 0
+    if ([int]::TryParse($raw.Trim(), [ref]$parsed) -and $parsed -ge 0 -and $parsed -le 60) {
+        $info.Valid = $true
+        $info.Value = $parsed
+    }
+    return $info
+}
+
+function Test-ConnectDelayChangedFromBackup {
+    # 比较“最早有效 cfg 备份”与当前配置的 preActionConnectDelaySec：有无不同、有效值不同 → 本工具改过。
+    # 无备份或两者相同 → 未改过（仅 MXU 既有配置/默认值不算本工具补丁）。
+    param($CurrentConfig, $BackupConfig)
+    $current = Get-ConnectDelayFieldInfo -Config $CurrentConfig
+    $backup = Get-ConnectDelayFieldInfo -Config $BackupConfig
+    if ($backup.HasField -ne $current.HasField) { return $true }
+    if (-not $current.HasField) { return $false }
+    if ($backup.Valid -ne $current.Valid) { return $true }
+    if ($current.Valid) { return ($backup.Value -ne $current.Value) }
+    # 两边都存在但都不是 0–60 的有效整数：按原始文本比较，避免把无意义的差异当成已改过。
+    return ($backup.Raw.Trim() -ne $current.Raw.Trim())
 }
 
 function Get-CdkForRoot {
@@ -537,6 +571,7 @@ function Get-PatchStatus {
         MxuConfigPresent      = $false
         ConnectDelay          = 5
         ConnectDelayConfigured = $false
+        ConnectDelayApplied    = $false
         Patched        = $false
         PartialApplied = $false
     }
@@ -588,8 +623,8 @@ function Get-PatchStatus {
         }
     }
 
-    # 复用统一的 MXU 配置查找（根目录 config 与 assets/config 两种布局），与核心脚本的 getHotkeyConfigFile 保持一致。
-    # 下方的快捷键备份匹配与提示都基于实际命中的 $cfgFile（basename），避免 assets 布局下误判。
+    # 复用统一的 MXU 配置查找（名称优先跨目录：root mxu-MaaEnd → assets mxu-MaaEnd → root mxu.json → assets mxu.json），
+    # 与核心脚本 getHotkeyConfigFile 的候选顺序保持一致；下方备份匹配与提示均基于实际命中的 $cfgFile（basename）。
     $cfgFile = Get-MxuConfigFileForRoot -Root $Root -ProjectName (Get-ProjectNameForRoot -Root $Root)
     $cfg = if ($cfgFile) { Get-JsonFile $cfgFile } else { $null }
     if ($cfgFile) { $status.MxuConfigPresent = $true }
@@ -601,22 +636,42 @@ function Get-PatchStatus {
             $status.ConnectDelayConfigured = $true
         }
     }
+
+    # 当前 MXU 配置的匹配备份（按文件名时间戳从早到晚），用于判断快捷键/连接前等待是否被本工具改过。
+    $cfgBackups = @()
+    if ($cfgFile) {
+        $backupDir = Join-Path $Root 'cache\maaend-patcher-backup'
+        if (Test-DirectoryPath $backupDir) {
+            $cfgBaseName = [regex]::Escape((Split-Path -Leaf $cfgFile))
+            $backupPattern = '^\d+-' + $cfgBaseName + '$'
+            $cfgBackups = @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match $backupPattern } |
+                Sort-Object Name)
+        }
+    }
+
+    # ConnectDelayApplied：取最早的“有效 cfg 备份”（可解析且含 settings 对象），比较其中 preActionConnectDelaySec 的
+    # 有无/有效值与当前配置；不同 → 本工具改过；无备份/与当前相同 → false（仅 ConnectDelayConfigured 不再视为已应用）。
+    if ($cfg -and $cfgFile -and $cfgBackups.Count -gt 0) {
+        foreach ($backupFile in $cfgBackups) {
+            $backupCfg = Get-JsonFile $backupFile.FullName
+            if (-not $backupCfg -or -not $backupCfg.settings) { continue }
+            $status.ConnectDelayApplied = Test-ConnectDelayChangedFromBackup -CurrentConfig $cfg -BackupConfig $backupCfg
+            break
+        }
+    }
+
     if ($cfg -and $cfg.settings -and $cfg.settings.hotkeys) {
         if ($cfg.settings.hotkeys.globalEnabled -eq $false) {
             # 区分“MaaEnd 原生仅前台”和“本工具曾经应用过快捷键补丁”：
             # 只有存在原始 globalEnabled 不为 false 的备份时，才视为本工具应用过。
             $hotkeyPatched = $false
-            $backupDir = Join-Path $Root 'cache\maaend-patcher-backup'
-            if (Test-DirectoryPath $backupDir) {
-                $cfgBaseName = [regex]::Escape((Split-Path -Leaf $cfgFile))
-                $backupPattern = '^\d+-' + $cfgBaseName + '$'
-                foreach ($backupFile in @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $backupPattern })) {
-                    $backupCfg = Get-JsonFile $backupFile.FullName
-                    if (-not $backupCfg) { continue }
-                    if (-not $backupCfg.settings -or -not $backupCfg.settings.hotkeys -or $backupCfg.settings.hotkeys.globalEnabled -ne $false) {
-                        $hotkeyPatched = $true
-                        break
-                    }
+            foreach ($backupFile in $cfgBackups) {
+                $backupCfg = Get-JsonFile $backupFile.FullName
+                if (-not $backupCfg) { continue }
+                if (-not $backupCfg.settings -or -not $backupCfg.settings.hotkeys -or $backupCfg.settings.hotkeys.globalEnabled -ne $false) {
+                    $hotkeyPatched = $true
+                    break
                 }
             }
             if ($hotkeyPatched) {
@@ -724,7 +779,8 @@ function Get-PatchStatus {
     $status.Patched = ($status.AutoUpdate -ne '未知') -and ($status.AutoTeleport -like '已恢复*') -and ($status.NodesReady -eq '已就绪')
 
     # PartialApplied：任一由本工具应用的功能已生效，仅启用 launch-order / 旧版制作 / 滑索 / 快捷键等可选功能时也能识别为已应用。
-    # 不计入默认的 ConnectDelayConfigured（MXU 既有配置不是本工具应用的证据），也不计入“仅前台（原生默认）”。
+    # 不计入默认的 ConnectDelayConfigured（MXU 既有配置不是本工具应用的证据），只有经备份比对确认被本工具改过的
+    # ConnectDelayApplied 才计入；也不计入“仅前台（原生默认）”。
     $status.PartialApplied = $status.Patched -or
         ($status.AutoUpdate -eq '已禁用（非强制）') -or
         ($status.AutoTeleport -like '已恢复*') -or
@@ -732,7 +788,8 @@ function Get-PatchStatus {
         ($status.LocalHotkey -eq '仅前台（已应用）') -or
         ($status.LaunchTasks -eq '已启用') -or
         ($status.LegacyCrafting -eq '已启用') -or
-        ($status.ZiplineAlways -eq '已解锁')
+        ($status.ZiplineAlways -eq '已解锁') -or
+        [bool]$status.ConnectDelayApplied
     return $status
 }
 
@@ -746,6 +803,21 @@ function Get-PatchSummaryDisplay {
         return @{ Text = '补丁状态：已应用（部分功能）'; ColorName = 'DarkOrange' }
     }
     return @{ Text = '补丁状态：尚未应用'; ColorName = 'Firebrick' }
+}
+
+function Test-HasAppliedPatch {
+    # 一键还原判断“是否检测到本工具已应用的补丁”。沿用原有列表，但只把“经备份比对确认被本工具改过”的 ConnectDelayApplied 计入：
+    # 仅 MXU 里原本就配置了非默认等待时间（无备份/与备份相同）不算本工具补丁；备份本身仍由 hasBackups 兜底提示。
+    param($Status)
+    if (-not $Status) { return $false }
+    if ($Status.AutoUpdate -like '已禁用*') { return $true }
+    if ($Status.AutoTeleport -like '已恢复*') { return $true }
+    if ($Status.LocalHotkey -eq '仅前台（已应用）') { return $true }
+    if ($Status.LaunchTasks -eq '已启用') { return $true }
+    if ($Status.LegacyCrafting -eq '已启用') { return $true }
+    if ($Status.ZiplineAlways -eq '已解锁') { return $true }
+    if ([bool]$Status.ConnectDelayApplied) { return $true }
+    return $false
 }
 
 function Update-StatusDisplay {
@@ -1024,13 +1096,10 @@ function Sync-PatchState {
         }
     }
 
-    $needsPatch = $actions.Count -gt 0
     # 每次应用/启动都顺带清除下载来源阻止标记（Mark of the Web），
     # 避免 MaaEnd 更新或重新解压后又被 Windows 视为不受信任。
+    # （原基于 $actions.Count 判断“无动作”的日志分支，在 --version-status 始终追加后恒不可达，已移除。）
     $actions += '--unblock-files'
-    if (-not $needsPatch) {
-        Write-Log '当前补丁状态与开关一致，将检查并解除 Windows 文件阻止标记。'
-    }
     if (-not (Invoke-Patcher -Root $Root -Actions $actions)) {
         return $false
     }
@@ -1280,6 +1349,41 @@ function Test-PathUnderRoot {
     return $full.StartsWith($RootPrefix, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-ProcessPathOrEmpty {
+    # 读取进程可执行文件路径；Path 为空、进程已退出或当前权限不可读时返回空字符串（不抛出）。
+    param($Process)
+    if (-not $Process) { return '' }
+    try {
+        $path = [string]$Process.Path
+        if ($null -eq $path) { return '' }
+        return $path.Trim()
+    } catch {
+        return ''
+    }
+}
+
+function Get-MaaEndProcessCandidates {
+    # 将同名 MaaEnd*/MXU* 进程分为：
+    #   Targets     —— Path 可读且位于当前 Root 内（应结束）；
+    #   UnknownPath —— 同名但 Path 为空/不可读（不能静默忽略，调用方须中止并要求管理员或手动关闭）；
+    #   其它目录的同名进程 / 无关进程直接忽略。
+    param([string]$RootPrefix, [object[]]$Processes)
+    $targets = @()
+    $unknownPath = @()
+    foreach ($proc in @($Processes)) {
+        if (-not $proc) { continue }
+        $procName = [string]$proc.ProcessName
+        if ($procName -notlike 'MaaEnd*' -and $procName -notlike 'MXU*') { continue }
+        $procPath = Get-ProcessPathOrEmpty -Process $proc
+        if ([string]::IsNullOrWhiteSpace($procPath)) {
+            $unknownPath += $proc
+            continue
+        }
+        if (Test-PathUnderRoot -Path $procPath -RootPrefix $RootPrefix) { $targets += $proc }
+    }
+    return @{ Targets = @($targets); UnknownPath = @($unknownPath) }
+}
+
 function Stop-MaaEndProcess {
     param([string]$Root)
     if (-not $Root) { $Root = $txtRoot.Text.Trim() }
@@ -1291,11 +1395,24 @@ function Stop-MaaEndProcess {
         return $false
     }
 
-    $targets = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-        ($_.ProcessName -like 'MaaEnd*' -or $_.ProcessName -like 'MXU*') -and
-        $_.Path -and
-        (Test-PathUnderRoot -Path $_.Path -RootPrefix $rootPrefix)
-    })
+    $candidates = Get-MaaEndProcessCandidates -RootPrefix $rootPrefix -Processes @(Get-Process -ErrorAction SilentlyContinue)
+    $targets = @($candidates.Targets)
+    # 只保留仍在运行的同名无路径进程（排除枚举后刚好退出的），避免把已退出进程误判为“无法确认”。
+    $unknownPathProcesses = @($candidates.UnknownPath | Where-Object { Get-Process -Id $_.Id -ErrorAction SilentlyContinue })
+
+    # 同名但 Path 为空/不可读：无法确认是否属于当前目录，不能静默忽略；中止操作并提示以管理员身份运行或手动关闭。
+    if ($unknownPathProcesses.Count -gt 0) {
+        $unknownNames = (($unknownPathProcesses | Select-Object -ExpandProperty ProcessName -Unique) -join ', ')
+        Write-Log "错误：检测到同名 MaaEnd/MXU 相关进程（$unknownNames），但无法读取其路径，无法确认是否属于当前目录；已中止操作。请以管理员身份运行本工具，或手动关闭这些进程后再试。"
+        [System.Windows.Forms.MessageBox]::Show(
+            "检测到同名进程（$unknownNames），但无法读取其路径，无法确认是否属于当前目录：`n$Root`n`n请以管理员身份运行本工具，或手动关闭这些进程后再试。",
+            '进程占用',
+            'OK',
+            'Error'
+        ) | Out-Null
+        return $false
+    }
+
     if ($targets.Count -eq 0) {
         return $true
     }
@@ -1306,14 +1423,19 @@ function Stop-MaaEndProcess {
     $targets | Stop-Process -Force -ErrorAction SilentlyContinue
 
     # 只等待本次匹配到、且仍位于规范化 Root 路径边界内的进程；其他目录的同名进程不影响结果。
+    # 目标进程的 Path 若在等待期间变为不可读，也视为尚未结束（不静默当作已结束）。
     $deadline = (Get-Date).AddSeconds(10)
     $remaining = @()
     do {
         Start-Sleep -Milliseconds 500
         $remaining = @(Get-Process -Id $targetIds -ErrorAction SilentlyContinue | Where-Object {
-            ($_.ProcessName -like 'MaaEnd*' -or $_.ProcessName -like 'MXU*') -and
-            $_.Path -and
-            (Test-PathUnderRoot -Path $_.Path -RootPrefix $rootPrefix)
+            $candidatePath = Get-ProcessPathOrEmpty -Process $_
+            if ([string]::IsNullOrWhiteSpace($candidatePath)) {
+                $true
+            } else {
+                ($_.ProcessName -like 'MaaEnd*' -or $_.ProcessName -like 'MXU*') -and
+                (Test-PathUnderRoot -Path $candidatePath -RootPrefix $rootPrefix)
+            }
         })
     } while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline)
 
@@ -1471,13 +1593,8 @@ function Invoke-OneClickRestore {
         return
     }
     $s = Get-PatchStatus -Root $Root
-    $hasApplied = ($s.AutoUpdate -like '已禁用*') -or
-        ($s.AutoTeleport -like '已恢复*') -or
-        ($s.LocalHotkey -eq '仅前台（已应用）') -or
-        ($s.LaunchTasks -eq '已启用') -or
-        ($s.LegacyCrafting -eq '已启用') -or
-        ($s.ZiplineAlways -eq '已解锁') -or
-        [bool]$s.ConnectDelayConfigured
+    # 仅被本工具改过的连接前等待（ConnectDelayApplied）才计入；MXU 既有配置本身不会误触发一键还原提示。
+    $hasApplied = Test-HasAppliedPatch -Status $s
     $backupDir = Join-Path $Root 'cache\maaend-patcher-backup'
     $hasBackups = $false
     if (Test-DirectoryPath $backupDir) {
