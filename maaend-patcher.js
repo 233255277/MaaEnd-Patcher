@@ -57,6 +57,113 @@ const DEFAULT_PC_REGIONS = [
   { name: 'Epic', label: 'Epic' },
 ];
 
+// 通过 interface.languages 指向的原生语言文件补充本工具任务文案。
+// 只追加以 Patcher/本工具选项命名的键；撤销时只删除这些键，不覆盖 MaaEnd 自带翻译。
+const PATCHER_LOCALE_KEYS = {
+  launch: [
+    'task.PatcherLaunchGamePC.label',
+    'task.PatcherLaunchGamePC.description',
+    'task.PatcherLaunchCloudWeb.label',
+    'task.PatcherLaunchCloudWeb.description',
+    'option.MaaEndPatcherLaunchGamePCRegion.label',
+    'option.MaaEndPatcherLaunchGamePCRegion.description',
+  ],
+  legacy: [
+    'task.LegacyCrafting.label',
+    'task.LegacyCrafting.description',
+    'task.SimpleProductionBatchStart.label',
+    'task.SimpleProductionBatchStart.description',
+  ],
+};
+
+const PATCHER_LOCALE_MESSAGES = {
+  zh_cn: {
+    'task.PatcherLaunchGamePC.label': '🚀启动游戏（PC·任务链）',
+    'task.PatcherLaunchGamePC.description':
+      '可放在任务链任意位置的 PC 启动游戏任务。保留顶部预任务用于首次连接控制器后，可把本任务放在“关闭游戏（PC）”之后实现“关游戏→写设置→再启动”；启动完成后会重新绑定游戏窗口。',
+    'task.PatcherLaunchCloudWeb.label': '🚀启动游戏（网页·任务链）',
+    'task.PatcherLaunchCloudWeb.description':
+      '可放在任务链任意位置的云游戏启动任务。可与“关闭游戏（网页）”任意排序：先关闭外壳，再在任务链中重新打开并绑定云游戏窗口（默认隐藏悬浮球与延迟角标）。',
+    'task.LegacyCrafting.label': '🧪简易制作（旧版·通用）',
+    'task.LegacyCrafting.description':
+      '旧版通用简易制作：进入简易制作界面后直接制作游戏当前选中的物品，不切换类别、不搜索物品，因此可制作随身装置、种植调配及游戏新增物品。请先在游戏内选好要制作的道具。',
+    'task.SimpleProductionBatchStart.label': '🔨批量简易制作（旧版·通用）',
+    'task.SimpleProductionBatchStart.description':
+      '旧版通用批量简易制作：对游戏当前选中的物品循环点击最大数量并制作，直到材料不足或背包已满。不切换类别、不搜索物品；请在简易制作界面中先选好要制作的道具再启动。',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': '启动区服（任务链）',
+    'option.MaaEndPatcherLaunchGamePCRegion.description':
+      '仅用于可放在任务链任意位置的“启动游戏（PC·任务链）”。自动检测启动器路径并跳过启动前设置；需要修改显示设置时请先放置“关闭游戏（PC）”并启用其“关闭后设置游戏”。',
+  },
+  zh_tw: {
+    'task.PatcherLaunchGamePC.label': '🚀啟動遊戲（PC·任務鏈）',
+    'task.PatcherLaunchGamePC.description':
+      '可放在任務鏈任意位置的 PC 啟動遊戲任務。保留頂部預任務用於首次連接控制器後，可把本任務放在「關閉遊戲（PC）」之後實現「關遊戲→寫設定→再啟動」；啟動完成後會重新綁定遊戲視窗。',
+    'task.PatcherLaunchCloudWeb.label': '🚀啟動遊戲（網頁·任務鏈）',
+    'task.PatcherLaunchCloudWeb.description':
+      '可放在任務鏈任意位置的雲遊戲啟動任務。可與「關閉遊戲（網頁）」任意排序：先關閉外殼，再在任務鏈中重新開啟並綁定雲遊戲視窗（預設隱藏懸浮球與延遲角標）。',
+    'task.LegacyCrafting.label': '🧪簡易製作（舊版·通用）',
+    'task.LegacyCrafting.description':
+      '舊版通用簡易製作：進入簡易製作介面後直接製作遊戲目前選取的物品，不切換類別、不搜尋物品，因此可製作隨身裝置、種植調配及遊戲新增物品。請先在遊戲內選好要製作的道具。',
+    'task.SimpleProductionBatchStart.label': '🔨批量簡易製作（舊版·通用）',
+    'task.SimpleProductionBatchStart.description':
+      '舊版通用批量簡易製作：對遊戲目前選取的物品循環點擊最大數量並製作，直到材料不足或背包已滿。不切換類別、不搜尋物品；請在簡易製作介面中先選好要製作的道具再啟動。',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': '啟動區服（任務鏈）',
+    'option.MaaEndPatcherLaunchGamePCRegion.description':
+      '僅用於可放在任務鏈任意位置的「啟動遊戲（PC·任務鏈）」。自動偵測啟動器路徑並跳過啟動前設定；需要修改顯示設定時請先放置「關閉遊戲（PC）」並啟用其「關閉後設定遊戲」。',
+  },
+  en_us: {
+    'task.PatcherLaunchGamePC.label': '🚀Launch Game (PC · Task Chain)',
+    'task.PatcherLaunchGamePC.description':
+      'A PC game-launch task that can be placed anywhere in a task chain. Keep the top pretask for the first controller connection, then place this task after "Close Game (PC)" to close the game, write settings, and relaunch; the game window is rebound after launch.',
+    'task.PatcherLaunchCloudWeb.label': '🚀Launch Game (Cloud Web · Task Chain)',
+    'task.PatcherLaunchCloudWeb.description':
+      'A cloud game-launch task that can be placed anywhere in a task chain. Order it freely with "Close Game (Cloud Web)": close the shell, then reopen and rebind the cloud game window in the chain (floating ball and latency badge are hidden by default).',
+    'task.LegacyCrafting.label': '🧪Simple Crafting (Legacy · Universal)',
+    'task.LegacyCrafting.description':
+      'Legacy universal simple crafting: enters the simple crafting screen and directly crafts the item currently selected in-game, without switching categories or searching for items. This supports portable devices, planting mixes, and newly added items. Select the target item in-game first.',
+    'task.SimpleProductionBatchStart.label': '🔨Batch Simple Crafting (Legacy · Universal)',
+    'task.SimpleProductionBatchStart.description':
+      'Legacy universal batch simple crafting: repeatedly crafts the currently selected item at the maximum quantity until materials run out or the backpack is full. It does not switch categories or search items; select the target item in the simple crafting screen before starting.',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': 'Launch Server (Task Chain)',
+    'option.MaaEndPatcherLaunchGamePCRegion.description':
+      'Used only by "Launch Game (PC · Task Chain)" when placed anywhere in a task chain. The launcher path is auto-detected and pre-launch display settings are skipped; to change display settings, place "Close Game (PC)" first and enable its "Apply game settings after closing" option.',
+  },
+  ja_jp: {
+    'task.PatcherLaunchGamePC.label': '🚀ゲーム起動（PC・タスクチェーン）',
+    'task.PatcherLaunchGamePC.description':
+      'タスクチェーンの任意の位置に置ける PC ゲーム起動タスクです。初回のコントローラー接続用に最上部のプリタスクを残したうえで、「ゲーム終了（PC）」の後に置くと「終了→設定書き込み→再起動」ができます。起動後はゲームウィンドウを再バインドします。',
+    'task.PatcherLaunchCloudWeb.label': '🚀ゲーム起動（クラウド・タスクチェーン）',
+    'task.PatcherLaunchCloudWeb.description':
+      'タスクチェーンの任意の位置に置けるクラウドゲーム起動タスクです。「ゲーム終了（クラウド）」と自由に並べ替えられます：シェルを閉じてから、チェーン内で再起動しクラウドゲームウィンドウを再バインドします（フローティングボールと遅延バッジは既定で非表示）。',
+    'task.LegacyCrafting.label': '🧪簡易製作（旧版・汎用）',
+    'task.LegacyCrafting.description':
+      '旧版汎用の簡易製作：簡易製作画面に入り、ゲーム内で現在選択中のアイテムを直接製作します。カテゴリ切替やアイテム検索は行わないため、携帯装置・栽培調合・新規追加アイテムも製作できます。先にゲーム内で製作したいアイテムを選択してください。',
+    'task.SimpleProductionBatchStart.label': '🔨簡易製作バッチ（旧版・汎用）',
+    'task.SimpleProductionBatchStart.description':
+      '旧版汎用の簡易製作バッチ：ゲーム内で現在選択中のアイテムを、素材不足またはバッグ満杯になるまで最大数量で繰り返し製作します。カテゴリ切替やアイテム検索は行いません。開始前に簡易製作画面で製作したいアイテムを選択してください。',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': '起動サーバー（タスクチェーン）',
+    'option.MaaEndPatcherLaunchGamePCRegion.description':
+      'タスクチェーンの任意の位置に置ける「ゲーム起動（PC・タスクチェーン）」専用の区服選択です。ランチャーのパスを自動検出し、起動前の表示設定はスキップします。表示設定を変更する場合は「ゲーム終了（PC）」を先に置き、その「終了後にゲーム設定を適用」を有効にしてください。',
+  },
+  ko_kr: {
+    'task.PatcherLaunchGamePC.label': '🚀게임 시작 (PC · 작업 체인)',
+    'task.PatcherLaunchGamePC.description':
+      '작업 체인의 어느 위치에나 놓을 수 있는 PC 게임 시작 작업입니다. 첫 컨트롤러 연결용 상단 사전 작업은 유지하고, 이 작업을 "게임 종료 (PC)" 뒤에 배치하면 게임 종료 → 설정 저장 → 재시작을 수행합니다. 시작 후 게임 창을 다시 바인딩합니다.',
+    'task.PatcherLaunchCloudWeb.label': '🚀게임 시작 (웹 · 작업 체인)',
+    'task.PatcherLaunchCloudWeb.description':
+      '작업 체인의 어느 위치에나 놓을 수 있는 클라우드 게임 시작 작업입니다. "게임 종료 (웹)"와 자유롭게 순서를 바꿀 수 있습니다: 셸을 닫은 뒤 체인에서 다시 열고 클라우드 게임 창을 다시 바인딩합니다 (플로팅 볼과 지연 배지는 기본적으로 숨김).',
+    'task.LegacyCrafting.label': '🧪간편 제작 (구버전 · 범용)',
+    'task.LegacyCrafting.description':
+      '구버전 범용 간편 제작: 간편 제작 화면에 들어가 게임에서 현재 선택한 아이템을 바로 제작합니다. 카테고리 전환이나 아이템 검색을 하지 않으므로 휴대 장치, 재배 조합, 새로 추가된 아이템도 제작할 수 있습니다. 먼저 게임에서 제작할 아이템을 선택하세요.',
+    'task.SimpleProductionBatchStart.label': '🔨간편 제작 일괄 (구버전 · 범용)',
+    'task.SimpleProductionBatchStart.description':
+      '구버전 범용 일괄 간편 제작: 게임에서 현재 선택한 아이템을 재료가 부족하거나 가방이 가득 찰 때까지 최대 수량으로 반복 제작합니다. 카테고리 전환이나 아이템 검색을 하지 않습니다. 시작 전에 간편 제작 화면에서 제작할 아이템을 선택하세요.',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': '시작 서버 (작업 체인)',
+    'option.MaaEndPatcherLaunchGamePCRegion.description':
+      '작업 체인의 어느 위치에나 놓을 수 있는 "게임 시작 (PC · 작업 체인)" 전용 서버 선택입니다. 런처 경로를 자동 감지하고 시작 전 표시 설정은 건너뜁니다. 표시 설정을 변경하려면 "게임 종료 (PC)"를 먼저 배치하고 "종료 후 게임 설정 적용"을 활성화하세요.',
+  },
+};
+
 const APPLY_FEATURE_FLAGS = [
   'auto-update',
   'teleport',
@@ -694,7 +801,7 @@ function buildLegacyBatchAdbOverrides() {
   };
 }
 
-function buildLegacyTasks(controllers, group) {
+function buildLegacyTasks(controllers, group, useLocaleKeys = false) {
   const validControllers =
     Array.isArray(controllers) && controllers.length > 0
       ? controllers
@@ -714,19 +821,21 @@ function buildLegacyTasks(controllers, group) {
     task: [
       {
         name: LEGACY_CRAFT_TASK_NAME,
-        label: '🧪简易制作（旧版·通用）',
+        label: useLocaleKeys ? '$task.LegacyCrafting.label' : '🧪简易制作（旧版·通用）',
         entry: `${LEGACY_CRAFT_PREFIX}Start`,
-        description:
-          '旧版通用简易制作：进入简易制作界面后直接制作游戏当前选中的物品，不切换类别、不搜索物品，因此可制作随身装置、种植调配及游戏新增物品。请先在游戏内选好要制作的道具。',
+        description: useLocaleKeys
+          ? '$task.LegacyCrafting.description'
+          : '旧版通用简易制作：进入简易制作界面后直接制作游戏当前选中的物品，不切换类别、不搜索物品，因此可制作随身装置、种植调配及游戏新增物品。请先在游戏内选好要制作的道具。',
         group: validGroup,
         controller: validControllers,
       },
       {
         name: LEGACY_BATCH_TASK_NAME,
-        label: '🔨批量简易制作（旧版·通用）',
+        label: useLocaleKeys ? '$task.SimpleProductionBatchStart.label' : '🔨批量简易制作（旧版·通用）',
         entry: `${LEGACY_BATCH_PREFIX}Start`,
-        description:
-          '旧版通用批量简易制作：对游戏当前选中的物品循环点击最大数量并制作，直到材料不足或背包已满。不切换类别、不搜索物品；请在简易制作界面中先选好要制作的道具再启动。',
+        description: useLocaleKeys
+          ? '$task.SimpleProductionBatchStart.description'
+          : '旧版通用批量简易制作：对游戏当前选中的物品循环点击最大数量并制作，直到材料不足或背包已满。不切换类别、不搜索物品；请在简易制作界面中先选好要制作的道具再启动。',
         group: validGroup,
         controller: validControllers,
       },
@@ -826,15 +935,17 @@ function buildLaunchNodes(options = {}) {
   return nodes;
 }
 
-function buildLaunchRegionOption(regions, defaultRegion) {
+function buildLaunchRegionOption(regions, defaultRegion, useLocaleKeys = false) {
   const normalized = normalizeRegions(regions);
   const selectedDefault = normalized.some((r) => r.name === defaultRegion)
     ? defaultRegion
     : normalized[0].name;
   return {
     type: 'select',
-    label: '启动区服（任务链）',
-    description: '仅用于可放在任务链任意位置的“启动游戏（PC·任务链）”。自动检测启动器路径并跳过启动前设置；需要修改显示设置时请先放置“关闭游戏（PC）”并启用其“关闭后设置游戏”。',
+    label: useLocaleKeys ? '$option.MaaEndPatcherLaunchGamePCRegion.label' : '启动区服（任务链）',
+    description: useLocaleKeys
+      ? '$option.MaaEndPatcherLaunchGamePCRegion.description'
+      : '仅用于可放在任务链任意位置的“启动游戏（PC·任务链）”。自动检测启动器路径并跳过启动前设置；需要修改显示设置时请先放置“关闭游戏（PC）”并启用其“关闭后设置游戏”。',
     controller: ['Win32-Front'],
     cases: normalized.map((region) => ({
       name: region.name,
@@ -852,14 +963,16 @@ function buildLaunchRegionOption(regions, defaultRegion) {
 function buildLaunchTasks(options = {}) {
   const pcAvailable = options.pcAvailable !== false;
   const cloudAvailable = options.cloudAvailable !== false;
+  const useLocaleKeys = options.useLocaleKeys === true;
   const tasks = [];
   if (pcAvailable) {
     tasks.push({
       name: 'PatcherLaunchGamePC',
-      label: '🚀启动游戏（PC·任务链）',
+      label: useLocaleKeys ? '$task.PatcherLaunchGamePC.label' : '🚀启动游戏（PC·任务链）',
       entry: `${LAUNCH_PC_PREFIX}Start`,
-      description:
-        '可放在任务链任意位置的 PC 启动游戏任务。保留顶部预任务用于首次连接控制器后，可把本任务放在“关闭游戏（PC）”之后实现“关游戏→写设置→再启动”；启动完成后会重新绑定游戏窗口。',
+      description: useLocaleKeys
+        ? '$task.PatcherLaunchGamePC.description'
+        : '可放在任务链任意位置的 PC 启动游戏任务。保留顶部预任务用于首次连接控制器后，可把本任务放在“关闭游戏（PC）”之后实现“关游戏→写设置→再启动”；启动完成后会重新绑定游戏窗口。',
       group: ['game_launch'],
       controller: ['Win32-Front'],
       option: [LAUNCH_REGION_OPTION],
@@ -868,10 +981,11 @@ function buildLaunchTasks(options = {}) {
   if (cloudAvailable) {
     tasks.push({
       name: 'PatcherLaunchCloudWeb',
-      label: '🚀启动游戏（网页·任务链）',
+      label: useLocaleKeys ? '$task.PatcherLaunchCloudWeb.label' : '🚀启动游戏（网页·任务链）',
       entry: `${LAUNCH_CLOUD_PREFIX}Start`,
-      description:
-        '可放在任务链任意位置的云游戏启动任务。可与“关闭游戏（网页）”任意排序：先关闭外壳，再在任务链中重新打开并绑定云游戏窗口（默认隐藏悬浮球与延迟角标）。',
+      description: useLocaleKeys
+        ? '$task.PatcherLaunchCloudWeb.description'
+        : '可放在任务链任意位置的云游戏启动任务。可与“关闭游戏（网页）”任意排序：先关闭外壳，再在任务链中重新打开并绑定云游戏窗口（默认隐藏悬浮球与延迟角标）。',
       group: ['game_launch'],
       controller: ['CloudWeb'],
     });
@@ -1278,6 +1392,177 @@ class Patcher {
     const file = this.resolveInterfaceFile();
     if (!file) return { file: null, data: null };
     return { file, data: this.readJson(file) };
+  }
+
+  getLocaleFiles() {
+    const { file: interfaceFile, data } = this.getInterfaceData();
+    if (
+      !interfaceFile ||
+      !data ||
+      !data.languages ||
+      typeof data.languages !== 'object' ||
+      Array.isArray(data.languages)
+    ) {
+      return { configured: false, files: [] };
+    }
+    const baseDir = path.dirname(interfaceFile);
+    const files = [];
+    for (const [lang, relativePath] of Object.entries(data.languages)) {
+      if (typeof relativePath !== 'string' || !relativePath) continue;
+      files.push({ lang, file: path.resolve(baseDir, relativePath) });
+    }
+    return { configured: files.length > 0, files };
+  }
+
+  ensureLocaleKeys(group) {
+    const keys = PATCHER_LOCALE_KEYS[group];
+    if (!keys) return { ok: false, changed: false, reason: 'unknown-group' };
+    const info = this.getLocaleFiles();
+    if (!info.configured) return { ok: false, changed: false, reason: 'no-languages' };
+    const unsupported = info.files.filter((entry) => !PATCHER_LOCALE_MESSAGES[entry.lang]);
+    if (unsupported.length > 0) {
+      this.log.warn(
+        `当前界面包含未内置翻译的语言（${unsupported.map((entry) => entry.lang).join(', ')}），新增任务保留内置中文文案`
+      );
+      return { ok: false, changed: false, reason: 'unsupported-language' };
+    }
+    let changed = false;
+    let ok = true;
+    for (const { lang, file } of info.files) {
+      try {
+        const result = this.mergeLocaleKeys(file, PATCHER_LOCALE_MESSAGES[lang], keys);
+        if (!result.ok) {
+          ok = false;
+          this.log.warn(
+            `未能补充 ${lang} 任务文案（${result.reason || 'unknown'}），新增任务保留内置中文文案`
+          );
+          continue;
+        }
+        if (result.changed) {
+          changed = true;
+          this.log.info(`已补充 ${lang} 任务文案（${keys.length} 项）`);
+        }
+      } catch (err) {
+        ok = false;
+        this.log.warn(`补充 ${lang} 任务文案失败: ${err.message}；新增任务保留内置中文文案`);
+      }
+    }
+    return { ok, changed, reason: ok ? undefined : 'incomplete' };
+  }
+
+  mergeLocaleKeys(file, messages, keys) {
+    if (!fs.existsSync(file)) return { ok: false, changed: false, reason: 'missing' };
+    const raw = fs.readFileSync(file, 'utf8');
+    const bom = raw.charCodeAt(0) === 0xfeff ? '\uFEFF' : '';
+    const text = bom ? raw.slice(1) : raw;
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      return { ok: false, changed: false, reason: 'invalid-json' };
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, changed: false, reason: 'not-object' };
+    }
+    const missing = [];
+    const mismatched = [];
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(data, key)) missing.push(key);
+      else if (data[key] !== messages[key]) mismatched.push(key);
+    }
+    if (missing.length === 0 && mismatched.length === 0) return { ok: true, changed: false };
+    let newText;
+    if (mismatched.length === 0) {
+      // 正常路径：只在文件末尾追加本工具自己的键，不重排/重写 MaaEnd 原有翻译。
+      const closeIndex = text.lastIndexOf('}');
+      if (closeIndex < 0) return { ok: false, changed: false, reason: 'invalid-object' };
+      const before = text.slice(0, closeIndex);
+      const after = text.slice(closeIndex);
+      const trimmed = before.replace(/\s+$/, '');
+      const nl = text.includes('\r\n') ? '\r\n' : '\n';
+      const block = missing
+        .map((key) => `    ${JSON.stringify(key)}: ${JSON.stringify(messages[key])}`)
+        .join(',' + nl);
+      if (trimmed === '{') newText = trimmed + nl + block + nl + after;
+      else newText = (trimmed.endsWith(',') ? trimmed : trimmed + ',') + nl + block + nl + after;
+      try {
+        JSON.parse(newText);
+      } catch (_) {
+        return { ok: false, changed: false, reason: 'insert-invalid' };
+      }
+    } else {
+      for (const key of keys) data[key] = messages[key];
+      newText = JSON.stringify(data, null, 4) + (text.endsWith('\n') ? '\n' : '');
+      try {
+        JSON.parse(newText);
+      } catch (_) {
+        return { ok: false, changed: false, reason: 'rewrite-invalid' };
+      }
+    }
+    this.backupFile(file);
+    writeFileAtomic(file, bom + newText);
+    return { ok: true, changed: true };
+  }
+
+  removeLocaleKeys(group) {
+    const keys = PATCHER_LOCALE_KEYS[group];
+    if (!keys) return false;
+    const info = this.getLocaleFiles();
+    let changed = false;
+    for (const { lang, file } of info.files) {
+      try {
+        if (!fs.existsSync(file)) continue;
+        const raw = fs.readFileSync(file, 'utf8');
+        const bom = raw.charCodeAt(0) === 0xfeff ? '\uFEFF' : '';
+        const text = bom ? raw.slice(1) : raw;
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch (_) {
+          continue;
+        }
+        const present = keys.filter((key) => Object.prototype.hasOwnProperty.call(data, key));
+        if (present.length === 0) continue;
+        let newText = null;
+        const messages = PATCHER_LOCALE_MESSAGES[lang] || {};
+        if (present.every((key) => data[key] === messages[key])) {
+          // 正常路径：只删除本工具追加的键，保留 MaaEnd 后续更新形成的换行/格式。
+          const nl = text.includes('\r\n') ? '\r\n' : '\n';
+          const filtered = text.split(/\r?\n/).filter((line) => {
+            const match = line.match(/^\s*("(?:[^"\\]|\\.)*")\s*:/);
+            if (!match) return true;
+            try {
+              return !keys.includes(JSON.parse(match[1]));
+            } catch (_) {
+              return true;
+            }
+          });
+          const candidate = filtered.join(nl).replace(/,(\s*}\s*)$/, '$1');
+          try {
+            const parsed = JSON.parse(candidate);
+            if (!keys.some((key) => Object.prototype.hasOwnProperty.call(parsed, key))) newText = candidate;
+          } catch (_) {
+            newText = null;
+          }
+        }
+        if (newText === null) {
+          for (const key of present) delete data[key];
+          newText = JSON.stringify(data, null, 4) + (text.endsWith('\n') ? '\n' : '');
+        }
+        try {
+          JSON.parse(newText);
+        } catch (_) {
+          continue;
+        }
+        this.backupFile(file);
+        writeFileAtomic(file, bom + newText);
+        changed = true;
+        this.log.info(`已移除 ${lang} 的补丁任务文案`);
+      } catch (err) {
+        this.log.warn(`移除 ${lang} 任务文案失败: ${err.message}`);
+      }
+    }
+    return changed;
   }
 
   ensureInterfaceImports(importPaths) {
@@ -2004,6 +2289,14 @@ class Patcher {
       }
     }
 
+    // 还原时同时移除本工具补充的任务文案键，保留 MaaEnd 自带语言文件内容。
+    try {
+      this.removeLocaleKeys('launch');
+      this.removeLocaleKeys('legacy');
+    } catch (_) {
+      // 语言文件缺失/损坏不应阻止补丁还原
+    }
+
     const metaFile = this.getVersionMetaFile();
     if (fs.existsSync(metaFile)) {
       try {
@@ -2318,7 +2611,9 @@ class Patcher {
     const hasInCrafting = availableNodes.has('InCrafting');
     const modernRewardFlow = availableNodes.has('SceneNoticeRewardsConfirmWithAnchor');
 
-    const tasksData = buildLegacyTasks(controllers, group);
+    const localeResult = this.ensureLocaleKeys('legacy');
+    const useLocaleKeys = localeResult.ok === true;
+    const tasksData = buildLegacyTasks(controllers, group, useLocaleKeys);
     const nodes = {
       ...buildLegacyCraftingNodes({ modernRewardFlow }),
       ...buildLegacyBatchNodes({ hasInCrafting, modernRewardFlow }),
@@ -2332,7 +2627,7 @@ class Patcher {
       this.log.warn('未能写入旧版制作 Pipeline，跳过旧版制作兼容补丁');
       return { name: 'legacy-crafting', skipped: true, reason: nodeInstall.reason || 'pipeline-write-failed' };
     }
-    let changed = nodeInstall.changed;
+    let changed = nodeInstall.changed || localeResult.changed;
     changed = this.writeFileIfChanged(taskFile, writeJsonText(taskFile, tasksData)) || changed;
     changed = this.ensureInterfaceImports([importPath]) || changed;
 
@@ -2378,6 +2673,7 @@ class Patcher {
     changed = this.removePipelineNodes(uniqueNodeNames, LEGACY_PIPELINE_FILE) || changed;
     changed =
       this.removeAdbOverrides(Object.keys(buildLegacyBatchAdbOverrides()), LEGACY_ADB_PIPELINE_FILE) || changed;
+    changed = this.removeLocaleKeys('legacy') || changed;
     if (!changed) {
       this.log.info('未发现旧版制作兼容补丁，跳过');
       return { name: 'legacy-crafting-revert', skipped: true, reason: 'not-patched' };
@@ -2455,10 +2751,13 @@ class Patcher {
       pcController,
       cloudController,
     });
-    const tasksData = buildLaunchTasks({ pcAvailable, cloudAvailable });
+    // 只有全部已配置界面语言都能成功补充文案时才使用翻译键，否则回退内置中文，避免出现原始键名。
+    const localeResult = this.ensureLocaleKeys('launch');
+    const useLocaleKeys = localeResult.ok === true;
+    const tasksData = buildLaunchTasks({ pcAvailable, cloudAvailable, useLocaleKeys });
     if (pcAvailable) {
       tasksData.option = {
-        [LAUNCH_REGION_OPTION]: buildLaunchRegionOption(info.regions, info.defaultRegion),
+        [LAUNCH_REGION_OPTION]: buildLaunchRegionOption(info.regions, info.defaultRegion, useLocaleKeys),
       };
     }
     const resourceDir = this.getResourceDir();
@@ -2472,7 +2771,7 @@ class Patcher {
       this.log.warn('未能写入任务链启动 Pipeline，跳过任务链启动补丁');
       return { name: 'launch-order', skipped: true, reason: nodeInstall.reason || 'pipeline-write-failed' };
     }
-    let changed = nodeInstall.changed;
+    let changed = nodeInstall.changed || localeResult.changed;
     changed = this.writeFileIfChanged(taskFile, writeJsonText(taskFile, tasksData)) || changed;
     changed = this.writeFileIfChanged(helperFile, '\uFEFF' + buildLaunchHelperScript()) || changed;
     changed = this.writeFileIfChanged(helperVbsFile, buildLaunchHelperVbs()) || changed;
@@ -2505,6 +2804,7 @@ class Patcher {
     }
     const nodeNames = Object.keys(buildLaunchNodes({ pcAvailable: true, cloudAvailable: true }));
     changed = this.removePipelineNodes(nodeNames, LAUNCH_PIPELINE_FILE) || changed;
+    changed = this.removeLocaleKeys('launch') || changed;
     if (!changed) {
       this.log.info('未发现任务链启动补丁，跳过');
       return { name: 'launch-order-revert', skipped: true, reason: 'not-patched' };

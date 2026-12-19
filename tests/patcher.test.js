@@ -776,6 +776,140 @@ test('旧版 PowerShell 启动节点可被 --launch-order 升级为隐藏 wscrip
   assert.match(closeLogs(logger2), /already-patched|任务链启动任务已存在/);
 });
 
+test('存在 interface.languages 时补充多语言文案，撤销后语言文件逐字节恢复', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const intfFile = path.join(root, 'interface.json');
+  const intf = readJson(intfFile);
+  intf.languages = {
+    zh_cn: 'locales/interface/zh_cn.json',
+    en_us: 'locales/interface/en_us.json',
+  };
+  writeJson(intfFile, intf);
+  const localeDir = path.join(root, 'locales', 'interface');
+  fs.mkdirSync(localeDir, { recursive: true });
+  const zhFile = path.join(localeDir, 'zh_cn.json');
+  const enFile = path.join(localeDir, 'en_us.json');
+  const zhOriginal =
+    '{\n    "task.Crafting.label": "🧪简易制作",\n    "task.Crafting.description": "原生描述",\n    "option.LaunchGamePCRegion.cases.CN.label": "国服 (官方启动器)"\n}\n';
+  const enOriginal =
+    '{\n    "task.Crafting.label": "🧪Simple Crafting",\n    "task.Crafting.description": "Native description",\n    "option.LaunchGamePCRegion.cases.CN.label": "CN Server"\n}\n';
+  fs.writeFileSync(zhFile, zhOriginal, 'utf8');
+  fs.writeFileSync(enFile, enOriginal, 'utf8');
+
+  assert.equal(
+    runCli([root, '--launch-order', '--legacy-crafting'], { logger: makeLogger() }),
+    0
+  );
+  const launchTasks = readJson(path.join(root, 'tasks', LAUNCH_TASK_FILE)).task;
+  assert.deepEqual(
+    launchTasks.map((item) => item.label),
+    ['$task.PatcherLaunchGamePC.label', '$task.PatcherLaunchCloudWeb.label']
+  );
+  assert.equal(launchTasks[0].description, '$task.PatcherLaunchGamePC.description');
+  assert.equal(launchTasks[1].description, '$task.PatcherLaunchCloudWeb.description');
+  const regionOption = readJson(path.join(root, 'tasks', LAUNCH_TASK_FILE)).option[LAUNCH_REGION_OPTION];
+  assert.equal(regionOption.label, '$option.MaaEndPatcherLaunchGamePCRegion.label');
+  assert.equal(regionOption.description, '$option.MaaEndPatcherLaunchGamePCRegion.description');
+  assert.deepEqual(
+    regionOption.cases.map((item) => item.label),
+    ['国服', '国际服', 'Steam']
+  );
+  const legacyTasks = readJson(path.join(root, 'tasks', LEGACY_TASK_FILE)).task;
+  assert.deepEqual(
+    legacyTasks.map((item) => item.label),
+    ['$task.LegacyCrafting.label', '$task.SimpleProductionBatchStart.label']
+  );
+  assert.equal(legacyTasks[0].description, '$task.LegacyCrafting.description');
+  assert.equal(legacyTasks[1].description, '$task.SimpleProductionBatchStart.description');
+
+  const zhPatched = JSON.parse(fs.readFileSync(zhFile, 'utf8'));
+  const enPatched = JSON.parse(fs.readFileSync(enFile, 'utf8'));
+  assert.equal(zhPatched['task.Crafting.label'], '🧪简易制作');
+  assert.equal(enPatched['task.Crafting.label'], '🧪Simple Crafting');
+  assert.equal(zhPatched['task.PatcherLaunchGamePC.label'], '🚀启动游戏（PC·任务链）');
+  assert.equal(zhPatched['task.LegacyCrafting.label'], '🧪简易制作（旧版·通用）');
+  assert.equal(enPatched['task.PatcherLaunchGamePC.label'], '🚀Launch Game (PC · Task Chain)');
+  assert.equal(enPatched['task.SimpleProductionBatchStart.label'], '🔨Batch Simple Crafting (Legacy · Universal)');
+  assert.equal(enPatched['task.SimpleProductionBatchStart.description'].includes('backpack'), true);
+  assert.equal(zhPatched['option.MaaEndPatcherLaunchGamePCRegion.label'], '启动区服（任务链）');
+  assert.ok(fs.readFileSync(zhFile, 'utf8').includes('"task.Crafting.label": "🧪简易制作"'));
+
+  // 仅撤销启动补丁：只删除 launch 组键，旧版制作键与任务保持
+  assert.equal(runCli([root, '--revert-launch-order'], { logger: makeLogger() }), 0);
+  const zhAfterLaunchRevert = JSON.parse(fs.readFileSync(zhFile, 'utf8'));
+  assert.equal(zhAfterLaunchRevert['task.PatcherLaunchGamePC.label'], undefined);
+  assert.equal(zhAfterLaunchRevert['option.MaaEndPatcherLaunchGamePCRegion.label'], undefined);
+  assert.equal(zhAfterLaunchRevert['task.LegacyCrafting.label'], '🧪简易制作（旧版·通用）');
+  assert.ok(readJson(path.join(root, 'tasks', LEGACY_TASK_FILE)).task[0].label.startsWith('$task.'));
+  assert.equal(fs.existsSync(path.join(root, 'tasks', LAUNCH_TASK_FILE)), false);
+
+  assert.equal(runCli([root, '--revert-legacy-crafting'], { logger: makeLogger() }), 0);
+  assert.equal(fs.readFileSync(zhFile, 'utf8'), zhOriginal, '中文语言文件应逐字节恢复');
+  assert.equal(fs.readFileSync(enFile, 'utf8'), enOriginal, '英文语言文件应逐字节恢复');
+
+  // 再次应用后用一键还原，同样只移除本工具键
+  assert.equal(runCli([root, '--launch-order', '--legacy-crafting'], { logger: makeLogger() }), 0);
+  assert.ok(fs.readFileSync(enFile, 'utf8').includes('Launch Game (PC'));
+  assert.equal(runCli([root, '--restore-all'], { logger: makeLogger() }), 0);
+  assert.equal(fs.readFileSync(zhFile, 'utf8'), zhOriginal);
+  assert.equal(fs.readFileSync(enFile, 'utf8'), enOriginal);
+});
+
+test('语言文件缺失或存在未内置语言时回退内置中文，不写坏语言文件', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const intfFile = path.join(root, 'interface.json');
+  const intf = readJson(intfFile);
+  intf.languages = {
+    zh_cn: 'locales/interface/zh_cn.json',
+    fr_fr: 'locales/interface/fr_fr.json',
+  };
+  writeJson(intfFile, intf);
+  const localeDir = path.join(root, 'locales', 'interface');
+  fs.mkdirSync(localeDir, { recursive: true });
+  const zhText = '{\n    "task.Crafting.label": "🧪简易制作"\n}\n';
+  const frText = '{\n    "task.Crafting.label": "🧪Création simple"\n}\n';
+  fs.writeFileSync(path.join(localeDir, 'zh_cn.json'), zhText, 'utf8');
+  fs.writeFileSync(path.join(localeDir, 'fr_fr.json'), frText, 'utf8');
+
+  assert.equal(runCli([root, '--launch-order'], { logger: makeLogger() }), 0);
+  const tasks = readJson(path.join(root, 'tasks', LAUNCH_TASK_FILE)).task;
+  assert.deepEqual(tasks.map((item) => item.label), ['🚀启动游戏（PC·任务链）', '🚀启动游戏（网页·任务链）']);
+  assert.equal(fs.readFileSync(path.join(localeDir, 'zh_cn.json'), 'utf8'), zhText);
+  assert.equal(fs.readFileSync(path.join(localeDir, 'fr_fr.json'), 'utf8'), frText);
+
+  assert.equal(runCli([root, '--revert-launch-order'], { logger: makeLogger() }), 0);
+  assert.equal(fs.readFileSync(path.join(localeDir, 'zh_cn.json'), 'utf8'), zhText);
+  assert.equal(fs.readFileSync(path.join(localeDir, 'fr_fr.json'), 'utf8'), frText);
+});
+
+test('撤销补丁时保留 MaaEnd 后续对语言文件的更新', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const intfFile = path.join(root, 'interface.json');
+  const intf = readJson(intfFile);
+  intf.languages = { en_us: 'locales/interface/en_us.json' };
+  writeJson(intfFile, intf);
+  const localeDir = path.join(root, 'locales', 'interface');
+  fs.mkdirSync(localeDir, { recursive: true });
+  const enFile = path.join(localeDir, 'en_us.json');
+  fs.writeFileSync(enFile, '{\n    "task.Crafting.label": "🧪Simple Crafting"\n}\n', 'utf8');
+  assert.equal(runCli([root, '--launch-order'], { logger: makeLogger() }), 0);
+  const patched = JSON.parse(fs.readFileSync(enFile, 'utf8'));
+  patched['task.Crafting.label'] = '🧪Simple Crafting v2';
+  patched['task.Crafting.newKey'] = 'Native update';
+  fs.writeFileSync(enFile, JSON.stringify(patched, null, 4) + '\n', 'utf8');
+
+  assert.equal(runCli([root, '--revert-launch-order'], { logger: makeLogger() }), 0);
+  const updated = JSON.parse(fs.readFileSync(enFile, 'utf8'));
+  assert.equal(updated['task.Crafting.label'], '🧪Simple Crafting v2');
+  assert.equal(updated['task.Crafting.newKey'], 'Native update');
+  assert.equal(updated['task.PatcherLaunchGamePC.label'], undefined);
+  assert.equal(updated['option.MaaEndPatcherLaunchGamePCRegion.label'], undefined);
+  assert.equal(updated['task.Crafting.description'], undefined);
+});
+
 test('默认应用同时落地全部新功能且不自动开启 local-hotkey；二次运行无变化', (t) => {
   const root = createReleaseFixture();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
