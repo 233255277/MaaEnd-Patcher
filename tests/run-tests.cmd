@@ -20,6 +20,10 @@ echo === Running patcher tests ===
 "%NODE_EXE%" "tests\patcher.test.js"
 if errorlevel 1 exit /b 1
 
+echo === Running locale/i18n tests ===
+"%NODE_EXE%" --test "tests\locale-i18n.test.js"
+if errorlevel 1 exit /b 1
+
 echo === Running update-check tests ===
 "%NODE_EXE%" "tests\update-check.test.js"
 if errorlevel 1 exit /b 1

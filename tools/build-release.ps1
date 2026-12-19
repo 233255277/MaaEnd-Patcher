@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$OutputDir = ''
+    [string]$OutputDir = '',
+    [string]$Version = 'v0.2.1'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -26,6 +27,8 @@ Push-Location -LiteralPath $projectRoot
 try {
     & $node 'tests\patcher.test.js'
     if ($LASTEXITCODE -ne 0) { throw 'patcher.test.js 测试失败。' }
+    & $node --test 'tests\locale-i18n.test.js'
+    if ($LASTEXITCODE -ne 0) { throw 'locale-i18n.test.js 测试失败。' }
     & $node 'tests\update-check.test.js'
     if ($LASTEXITCODE -ne 0) { throw 'update-check.test.js 测试失败。' }
     & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File 'tests\gui-settings.test.ps1'
@@ -44,7 +47,7 @@ try {
     foreach ($name in @('node.exe', 'LICENSE', 'README.txt', 'launch-gui.vbs', 'MaaEndPatcherGUI.dat', 'MaaEndCacheBlock.ps1')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot "runtime\$name") -Destination (Join-Path $stage "runtime\$name") -Force
     }
-    $outZip = Join-Path $OutputDir 'MaaEnd-Patcher-v0.2.zip'
+    $outZip = Join-Path $OutputDir "MaaEnd-Patcher-$Version.zip"
     if (Test-Path -LiteralPath $outZip) { Remove-Item -LiteralPath $outZip -Force }
     if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $outZip -CompressionLevel Optimal

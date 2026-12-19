@@ -26,6 +26,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const DEFAULT_ROOT = __dirname;
 const BACKUP_RELATIVE = path.join('cache', 'maaend-patcher-backup');
@@ -112,55 +113,55 @@ const PATCHER_LOCALE_MESSAGES = {
       '僅用於可放在任務鏈任意位置的「啟動遊戲（PC·任務鏈）」。自動偵測啟動器路徑並跳過啟動前設定；需要修改顯示設定時請先放置「關閉遊戲（PC）」並啟用其「關閉後設定遊戲」。',
   },
   en_us: {
-    'task.PatcherLaunchGamePC.label': '🚀Launch Game (PC · Task Chain)',
+    'task.PatcherLaunchGamePC.label': '🚀 Launch Game (PC · Task List)',
     'task.PatcherLaunchGamePC.description':
-      'A PC game-launch task that can be placed anywhere in a task chain. Keep the top pretask for the first controller connection, then place this task after "Close Game (PC)" to close the game, write settings, and relaunch; the game window is rebound after launch.',
-    'task.PatcherLaunchCloudWeb.label': '🚀Launch Game (Cloud Web · Task Chain)',
+      'A task that launches the PC game and can be placed anywhere in the task list. Keep the top pretask for the first controller connection, then place this task after "Close Game (PC)" to close the game, apply game settings, and relaunch. The controller reconnects to the game window after launch.',
+    'task.PatcherLaunchCloudWeb.label': '🚀 Launch Game (Web · Task List)',
     'task.PatcherLaunchCloudWeb.description':
-      'A cloud game-launch task that can be placed anywhere in a task chain. Order it freely with "Close Game (Cloud Web)": close the shell, then reopen and rebind the cloud game window in the chain (floating ball and latency badge are hidden by default).',
+      'A task that launches the cloud game and can be placed anywhere in the task list. It can be placed before or after "Close Game (Web)" as needed; to restart, close the shell, then reopen it from the task list and reconnect the controller to the cloud game window (the floating ball and latency badge are hidden by default).',
     'task.LegacyCrafting.label': '🧪Simple Crafting (Legacy · Universal)',
     'task.LegacyCrafting.description':
-      'Legacy universal simple crafting: enters the simple crafting screen and directly crafts the item currently selected in-game, without switching categories or searching for items. This supports portable devices, planting mixes, and newly added items. Select the target item in-game first.',
+      'Legacy universal simple crafting: enters the simple crafting screen and directly crafts the item currently selected in the game, without switching categories or searching for items. It can therefore craft Personal Devices, Planting items, and items newly added to the game. Select the target item in-game first.',
     'task.SimpleProductionBatchStart.label': '🔨Batch Simple Crafting (Legacy · Universal)',
     'task.SimpleProductionBatchStart.description':
-      'Legacy universal batch simple crafting: repeatedly crafts the currently selected item at the maximum quantity until materials run out or the backpack is full. It does not switch categories or search items; select the target item in the simple crafting screen before starting.',
-    'option.MaaEndPatcherLaunchGamePCRegion.label': 'Launch Server (Task Chain)',
+      'Legacy universal batch simple crafting: repeatedly crafts the currently selected item at maximum quantity until materials run out or the backpack is full. It does not switch categories or search for items; select the target item in the simple crafting screen before starting.',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': 'Launch Region (Task List)',
     'option.MaaEndPatcherLaunchGamePCRegion.description':
-      'Used only by "Launch Game (PC · Task Chain)" when placed anywhere in a task chain. The launcher path is auto-detected and pre-launch display settings are skipped; to change display settings, place "Close Game (PC)" first and enable its "Apply game settings after closing" option.',
+      'Used only by "Launch Game (PC · Task List)", which can be placed anywhere in the task list. The launcher path is auto-detected and pre-launch game settings are skipped; to change display settings, place "Close Game (PC)" first and enable its "Apply game settings after close" option.',
   },
   ja_jp: {
-    'task.PatcherLaunchGamePC.label': '🚀ゲーム起動（PC・タスクチェーン）',
+    'task.PatcherLaunchGamePC.label': '🚀 ゲーム起動（PC・タスク一覧）',
     'task.PatcherLaunchGamePC.description':
-      'タスクチェーンの任意の位置に置ける PC ゲーム起動タスクです。初回のコントローラー接続用に最上部のプリタスクを残したうえで、「ゲーム終了（PC）」の後に置くと「終了→設定書き込み→再起動」ができます。起動後はゲームウィンドウを再バインドします。',
-    'task.PatcherLaunchCloudWeb.label': '🚀ゲーム起動（クラウド・タスクチェーン）',
+      'タスク一覧の任意の位置に置ける PC ゲームの起動タスクです。初回のコントローラー接続用に最上部のプリタスクを残したうえで、本タスクを「ゲーム終了（PC）」の後に置くと「終了→設定の適用→再起動」ができます。起動後はコントローラーをゲームウィンドウに再接続します。',
+    'task.PatcherLaunchCloudWeb.label': '🚀 ゲーム起動（Web・タスク一覧）',
     'task.PatcherLaunchCloudWeb.description':
-      'タスクチェーンの任意の位置に置けるクラウドゲーム起動タスクです。「ゲーム終了（クラウド）」と自由に並べ替えられます：シェルを閉じてから、チェーン内で再起動しクラウドゲームウィンドウを再バインドします（フローティングボールと遅延バッジは既定で非表示）。',
+      'タスク一覧の任意の位置に置ける、クラウド終末地のWeb版を起動するタスクです。「ゲーム終了（Web）」と自由に順序を入れ替えられます：シェルを閉じてから、本タスクで再度開き、コントローラーをクラウドゲームのウィンドウに再接続します（フローティングボタンと遅延表示は既定で非表示です）。',
     'task.LegacyCrafting.label': '🧪簡易製作（旧版・汎用）',
     'task.LegacyCrafting.description':
-      '旧版汎用の簡易製作：簡易製作画面に入り、ゲーム内で現在選択中のアイテムを直接製作します。カテゴリ切替やアイテム検索は行わないため、携帯装置・栽培調合・新規追加アイテムも製作できます。先にゲーム内で製作したいアイテムを選択してください。',
-    'task.SimpleProductionBatchStart.label': '🔨簡易製作バッチ（旧版・汎用）',
+      '旧版の汎用簡易製作：簡易製作画面に入り、ゲーム内で現在選択中のアイテムを直接製作します。カテゴリの切り替えやアイテム検索を行わないため、携帯アイテムや栽培用のアイテム、ゲームに新たに追加されたアイテムも製作できます。先にゲーム内で製作したいアイテムを選択してください。',
+    'task.SimpleProductionBatchStart.label': '🔨一括簡易製作（旧版・汎用）',
     'task.SimpleProductionBatchStart.description':
-      '旧版汎用の簡易製作バッチ：ゲーム内で現在選択中のアイテムを、素材不足またはバッグ満杯になるまで最大数量で繰り返し製作します。カテゴリ切替やアイテム検索は行いません。開始前に簡易製作画面で製作したいアイテムを選択してください。',
-    'option.MaaEndPatcherLaunchGamePCRegion.label': '起動サーバー（タスクチェーン）',
+      '旧版の汎用一括簡易製作：ゲーム内で現在選択中のアイテムを、素材不足またはバックパックがいっぱいになるまで最大数で繰り返し製作します。カテゴリの切り替えやアイテム検索は行いません。開始前に簡易製作画面で製作したいアイテムを選択してください。',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': '起動先サーバー（タスク一覧）',
     'option.MaaEndPatcherLaunchGamePCRegion.description':
-      'タスクチェーンの任意の位置に置ける「ゲーム起動（PC・タスクチェーン）」専用の区服選択です。ランチャーのパスを自動検出し、起動前の表示設定はスキップします。表示設定を変更する場合は「ゲーム終了（PC）」を先に置き、その「終了後にゲーム設定を適用」を有効にしてください。',
+      'タスク一覧の任意の位置に置ける「ゲーム起動（PC・タスク一覧）」専用のサーバー選択です。ランチャーのパスを自動検出し、起動前のゲーム設定はスキップします。表示設定を変更する場合は「ゲーム終了（PC）」を先に置き、その「終了後にゲーム設定を適用」を有効にしてください。',
   },
   ko_kr: {
-    'task.PatcherLaunchGamePC.label': '🚀게임 시작 (PC · 작업 체인)',
+    'task.PatcherLaunchGamePC.label': '🚀 게임 실행 (PC · 작업 목록)',
     'task.PatcherLaunchGamePC.description':
-      '작업 체인의 어느 위치에나 놓을 수 있는 PC 게임 시작 작업입니다. 첫 컨트롤러 연결용 상단 사전 작업은 유지하고, 이 작업을 "게임 종료 (PC)" 뒤에 배치하면 게임 종료 → 설정 저장 → 재시작을 수행합니다. 시작 후 게임 창을 다시 바인딩합니다.',
-    'task.PatcherLaunchCloudWeb.label': '🚀게임 시작 (웹 · 작업 체인)',
+      '작업 목록의 어느 위치에나 배치할 수 있는 PC 게임 실행 작업입니다. 첫 컨트롤러 연결을 위해 상단 사전 작업은 유지하고, 이 작업을 "게임 종료 (PC)" 뒤에 배치하면 게임 종료 → 설정 적용 → 재실행을 수행합니다. 실행 후 컨트롤러를 게임 창에 다시 연결합니다.',
+    'task.PatcherLaunchCloudWeb.label': '🚀 게임 실행 (웹 · 작업 목록)',
     'task.PatcherLaunchCloudWeb.description':
-      '작업 체인의 어느 위치에나 놓을 수 있는 클라우드 게임 시작 작업입니다. "게임 종료 (웹)"와 자유롭게 순서를 바꿀 수 있습니다: 셸을 닫은 뒤 체인에서 다시 열고 클라우드 게임 창을 다시 바인딩합니다 (플로팅 볼과 지연 배지는 기본적으로 숨김).',
+      '작업 목록의 어느 위치에나 배치할 수 있는 클라우드 게임 실행 작업입니다. "게임 종료 (웹)"와 자유롭게 순서를 바꿀 수 있습니다: 셸을 닫은 뒤 이 작업으로 다시 열고 컨트롤러를 클라우드 게임 창에 다시 연결합니다 (플로팅 버튼과 지연 배지는 기본적으로 숨겨집니다).',
     'task.LegacyCrafting.label': '🧪간편 제작 (구버전 · 범용)',
     'task.LegacyCrafting.description':
-      '구버전 범용 간편 제작: 간편 제작 화면에 들어가 게임에서 현재 선택한 아이템을 바로 제작합니다. 카테고리 전환이나 아이템 검색을 하지 않으므로 휴대 장치, 재배 조합, 새로 추가된 아이템도 제작할 수 있습니다. 먼저 게임에서 제작할 아이템을 선택하세요.',
-    'task.SimpleProductionBatchStart.label': '🔨간편 제작 일괄 (구버전 · 범용)',
+      '구버전 범용 간편 제작: 간편 제작 화면에 들어가 게임에서 현재 선택한 아이템을 바로 제작합니다. 카테고리 전환이나 아이템 검색을 하지 않으므로 휴대 장치, 논배미 제작, 게임에 새로 추가된 아이템도 제작할 수 있습니다. 먼저 게임에서 제작할 아이템을 선택하세요.',
+    'task.SimpleProductionBatchStart.label': '🔨일괄 간편 제작 (구버전 · 범용)',
     'task.SimpleProductionBatchStart.description':
-      '구버전 범용 일괄 간편 제작: 게임에서 현재 선택한 아이템을 재료가 부족하거나 가방이 가득 찰 때까지 최대 수량으로 반복 제작합니다. 카테고리 전환이나 아이템 검색을 하지 않습니다. 시작 전에 간편 제작 화면에서 제작할 아이템을 선택하세요.',
-    'option.MaaEndPatcherLaunchGamePCRegion.label': '시작 서버 (작업 체인)',
+      '구버전 범용 일괄 간편 제작: 게임에서 현재 선택한 아이템을 재료가 부족하거나 배낭이 가득 찰 때까지 최대 수량으로 반복 제작합니다. 카테고리 전환이나 아이템 검색을 하지 않습니다. 시작 전에 간편 제작 화면에서 제작할 아이템을 선택하세요.',
+    'option.MaaEndPatcherLaunchGamePCRegion.label': '실행할 서버 (작업 목록)',
     'option.MaaEndPatcherLaunchGamePCRegion.description':
-      '작업 체인의 어느 위치에나 놓을 수 있는 "게임 시작 (PC · 작업 체인)" 전용 서버 선택입니다. 런처 경로를 자동 감지하고 시작 전 표시 설정은 건너뜁니다. 표시 설정을 변경하려면 "게임 종료 (PC)"를 먼저 배치하고 "종료 후 게임 설정 적용"을 활성화하세요.',
+      '작업 목록의 어느 위치에나 배치할 수 있는 "게임 실행 (PC · 작업 목록)" 전용 서버 선택입니다. 런처 경로를 자동 감지하고 실행 전 게임 설정은 건너뜁니다. 표시 설정을 변경하려면 "게임 종료 (PC)"를 먼저 배치하고 "종료 후 게임 설정 적용"을 활성화하세요.',
   },
 };
 
@@ -298,6 +299,45 @@ function readJsonText(file) {
 
 function writeJsonText(file, data) {
   return JSON.stringify(data, null, 4) + '\n';
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return (
+      '{' +
+      Object.keys(value)
+        .sort()
+        .map((key) => JSON.stringify(key) + ':' + canonicalJson(value[key]))
+        .join(',') +
+      '}'
+    );
+  }
+  return JSON.stringify(value);
+}
+
+// interface.json 的“官方内容指纹”：忽略版本号与本工具会增删的任务导入。
+// 若官方发布了同号版本并改写了 interface.json 的其它内容，指纹会变化，restore 就不会回退版本号。
+function getInterfaceOfficialFingerprint(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return '';
+  let copy;
+  try {
+    copy = JSON.parse(JSON.stringify(data));
+  } catch (_) {
+    return '';
+  }
+  delete copy.version;
+  if (Array.isArray(copy.import)) {
+    const patcherImports = new Set([
+      'tasks/maaendpatcherlaunchtasks.json',
+      'tasks/maaendpatcherlegacycrafting.json',
+    ]);
+    copy.import = copy.import.filter((entry) => {
+      if (typeof entry !== 'string') return true;
+      return !patcherImports.has(normalizeImportPath(entry).toLowerCase());
+    });
+  }
+  return crypto.createHash('sha256').update(canonicalJson(copy)).digest('hex');
 }
 
 function writeFileAtomic(file, content) {
@@ -1118,6 +1158,7 @@ class Patcher {
         preNum: Number.isInteger(data.preNum) && data.preNum >= 0 ? data.preNum : 1,
         status: typeof data.status === 'string' ? data.status : '',
         currentVersion: typeof data.currentVersion === 'string' ? data.currentVersion : '',
+        officialFingerprint: typeof data.officialFingerprint === 'string' ? data.officialFingerprint : '',
       };
     } catch (_) {
       return null;
@@ -1248,6 +1289,7 @@ class Patcher {
         preNum,
         status: targetStatus,
         currentVersion: targetVersion,
+        officialFingerprint: getInterfaceOfficialFingerprint(data),
       });
     } catch (err) {
       // 版本号与状态记录必须作为一个整体成功；元数据写入失败时恢复原 interface.json。
@@ -1450,6 +1492,87 @@ class Patcher {
     return { ok, changed, reason: ok ? undefined : 'incomplete' };
   }
 
+  skipJsonWhitespaceAndComments(text, index) {
+    let i = index;
+    while (i < text.length) {
+      const ch = text[i];
+      if (/\s/.test(ch)) {
+        i++;
+        continue;
+      }
+      if (ch === '/' && text[i + 1] === '/') {
+        i += 2;
+        while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+        continue;
+      }
+      if (ch === '/' && text[i + 1] === '*') {
+        i += 2;
+        while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+        i += 2;
+        continue;
+      }
+      break;
+    }
+    return i;
+  }
+
+  // 只删除指定顶层属性本身，不整行吞掉同一行的官方新增键；支持同行多键、紧凑 JSON 与 JSONC 注释。
+  removeLocalePropertyFromText(text, key) {
+    const pattern = new RegExp(`"${escapeRegExp(key)}"\\s*:\\s*"(?:[^"\\\\]|\\\\.)*"`, 'g');
+    const matches = [];
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
+      matches.push({ start: match.index, end: match.index + match[0].length });
+    }
+    if (matches.length !== 1) return null;
+    const { start, end } = matches[0];
+    let prev = start - 1;
+    while (prev >= 0 && /\s/.test(text[prev])) prev--;
+    const prevChar = prev >= 0 ? text[prev] : '';
+    if (prevChar !== '{' && prevChar !== ',') return null;
+    const nextAfter = this.skipJsonWhitespaceAndComments(text, end);
+    const nextChar = text[nextAfter] || '';
+    if (nextChar !== ',' && nextChar !== '}') return null;
+
+    const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+    const lineBreak = text.indexOf('\n', end);
+    const lineEnd = lineBreak < 0 ? text.length : lineBreak + 1;
+    let lineEndWithoutBreak = lineBreak < 0 ? text.length : lineBreak;
+    if (lineBreak > 0 && text[lineEndWithoutBreak - 1] === '\r') lineEndWithoutBreak--;
+    const beforeOnLine = text.slice(lineStart, start);
+    const afterOnLine = text.slice(end, lineEndWithoutBreak);
+    const propertyAloneOnLine =
+      /^[ \t]*$/.test(beforeOnLine) && /^[ \t]*,?[ \t]*$/.test(afterOnLine);
+
+    if (propertyAloneOnLine) {
+      if (!afterOnLine.includes(',')) {
+        let beforeLine = lineStart - 1;
+        while (beforeLine >= 0 && /\s/.test(text[beforeLine])) beforeLine--;
+        if (beforeLine >= 0 && text[beforeLine] === ',') {
+          const afterRemoval = this.skipJsonWhitespaceAndComments(text, lineEnd);
+          if (text[afterRemoval] === '}') {
+            return (
+              text.slice(0, beforeLine) +
+              text.slice(beforeLine + 1, lineStart) +
+              text.slice(lineEnd)
+            );
+          }
+        }
+      }
+      return text.slice(0, lineStart) + text.slice(lineEnd);
+    }
+
+    if (nextChar === ',') {
+      let removeEnd = nextAfter + 1;
+      while (removeEnd < text.length && (text[removeEnd] === ' ' || text[removeEnd] === '\t')) removeEnd++;
+      return text.slice(0, start) + text.slice(removeEnd);
+    }
+    if (prevChar === ',') {
+      return text.slice(0, prev) + text.slice(end);
+    }
+    return text.slice(0, start) + text.slice(end);
+  }
+
   mergeLocaleKeys(file, messages, keys) {
     if (!fs.existsSync(file)) return { ok: false, changed: false, reason: 'missing' };
     const raw = fs.readFileSync(file, 'utf8');
@@ -1479,6 +1602,25 @@ class Patcher {
       const before = text.slice(0, closeIndex);
       const after = text.slice(closeIndex);
       const trimmed = before.replace(/\s+$/, '');
+      const rootOpen = text.indexOf('{');
+      const compactRoot =
+        rootOpen >= 0 && rootOpen < closeIndex && !/[\r\n]/.test(text.slice(rootOpen, closeIndex + 1));
+      if (compactRoot) {
+        // 紧凑单行 JSON（允许文件末尾有换行）：保持根对象单行形态，避免 apply/restore 产生换行漂移。
+        const entries = missing
+          .map((key) => `${JSON.stringify(key)}: ${JSON.stringify(messages[key])}`)
+          .join(',');
+        if (trimmed === '{') newText = before + entries + after;
+        else newText = (trimmed.endsWith(',') ? trimmed : trimmed + ',') + entries + after;
+        try {
+          JSON.parse(newText);
+        } catch (_) {
+          return { ok: false, changed: false, reason: 'insert-invalid' };
+        }
+        this.backupFile(file);
+        writeFileAtomic(file, bom + newText);
+        return { ok: true, changed: true };
+      }
       const nl = text.includes('\r\n') ? '\r\n' : '\n';
       const block = missing
         .map((key) => `    ${JSON.stringify(key)}: ${JSON.stringify(messages[key])}`)
@@ -1516,33 +1658,52 @@ class Patcher {
         const bom = raw.charCodeAt(0) === 0xfeff ? '\uFEFF' : '';
         const text = bom ? raw.slice(1) : raw;
         let data;
+        let strictJson = true;
         try {
           data = JSON.parse(text);
         } catch (_) {
+          strictJson = false;
+          try {
+            data = parseJsonc(text);
+          } catch (_) {
+            this.log.warn(`移除 ${lang} 任务文案失败: 语言文件不是可解析的 JSON/JSONC，已跳过（${file}）`);
+            continue;
+          }
+        }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          this.log.warn(`移除 ${lang} 任务文案失败: 语言文件不是 JSON 对象，已跳过（${file}）`);
           continue;
         }
         const present = keys.filter((key) => Object.prototype.hasOwnProperty.call(data, key));
         if (present.length === 0) continue;
         let newText = null;
         const messages = PATCHER_LOCALE_MESSAGES[lang] || {};
-        if (present.every((key) => data[key] === messages[key])) {
-          // 正常路径：只删除本工具追加的键，保留 MaaEnd 后续更新形成的换行/格式。
-          const nl = text.includes('\r\n') ? '\r\n' : '\n';
-          const filtered = text.split(/\r?\n/).filter((line) => {
-            const match = line.match(/^\s*("(?:[^"\\]|\\.)*")\s*:/);
-            if (!match) return true;
-            try {
-              return !keys.includes(JSON.parse(match[1]));
-            } catch (_) {
-              return true;
+        if (present.every((key) => typeof data[key] === 'string' && data[key] === messages[key])) {
+          // 正常路径：精准删除本工具自己的属性，保留 MaaEnd 后续更新形成的格式、注释与同行官方键。
+          let candidate = text;
+          for (const key of keys) {
+            if (!present.includes(key)) continue;
+            const next = this.removeLocalePropertyFromText(candidate, key);
+            if (next === null) {
+              candidate = null;
+              break;
             }
-          });
-          const candidate = filtered.join(nl).replace(/,(\s*}\s*)$/, '$1');
-          try {
-            const parsed = JSON.parse(candidate);
-            if (!keys.some((key) => Object.prototype.hasOwnProperty.call(parsed, key))) newText = candidate;
-          } catch (_) {
-            newText = null;
+            candidate = next;
+          }
+          if (candidate !== null) {
+            try {
+              const parsed = parseJsonc(candidate);
+              if (
+                parsed &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed) &&
+                !keys.some((key) => Object.prototype.hasOwnProperty.call(parsed, key))
+              ) {
+                newText = candidate;
+              }
+            } catch (_) {
+              newText = null;
+            }
           }
         }
         if (newText === null) {
@@ -1550,14 +1711,24 @@ class Patcher {
           newText = JSON.stringify(data, null, 4) + (text.endsWith('\n') ? '\n' : '');
         }
         try {
-          JSON.parse(newText);
+          const parsed = parseJsonc(newText);
+          if (
+            !parsed ||
+            typeof parsed !== 'object' ||
+            Array.isArray(parsed) ||
+            keys.some((key) => Object.prototype.hasOwnProperty.call(parsed, key))
+          ) {
+            this.log.warn(`移除 ${lang} 任务文案失败: 清理后仍残留工具键或结构异常（${file}）`);
+            continue;
+          }
         } catch (_) {
+          this.log.warn(`移除 ${lang} 任务文案失败: 清理结果不是合法 JSON/JSONC（${file}）`);
           continue;
         }
         this.backupFile(file);
         writeFileAtomic(file, bom + newText);
         changed = true;
-        this.log.info(`已移除 ${lang} 的补丁任务文案`);
+        this.log.info(`已移除 ${lang} 的补丁任务文案${strictJson ? '' : '（JSONC，保留注释）'}`);
       } catch (err) {
         this.log.warn(`移除 ${lang} 任务文案失败: ${err.message}`);
       }
@@ -1846,6 +2017,7 @@ class Patcher {
         preNum,
         status: 'debug',
         currentVersion: targetVersion,
+        officialFingerprint: getInterfaceOfficialFingerprint(data),
       });
     } catch (err) {
       try {
@@ -2181,6 +2353,15 @@ class Patcher {
     const current = this.readJson(file);
     const meta = this.readVersionMeta();
     const sourceParsed = meta ? parseVersionForStatus(meta.sourceVersion) : null;
+    if (
+      meta &&
+      meta.officialFingerprint &&
+      meta.currentVersion === current.version &&
+      meta.officialFingerprint !== getInterfaceOfficialFingerprint(current)
+    ) {
+      this.log.warn('检测到 interface.json 在版本状态切换后被 MaaEnd 官方更新，跳过版本回退以保留新版内容');
+      return { name: 'interface-revert', skipped: true, reason: 'official-interface-updated' };
+    }
     if (
       meta &&
       meta.currentVersion === current.version &&

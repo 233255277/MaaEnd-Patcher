@@ -230,19 +230,153 @@ function Initialize-GuiInstanceLock {
     }
 }
 
-# 备份文件 -> 目标相对路径（用于还原）
-$script:BackupTargetMap = @{
-    'interface.json'    = 'interface.json'
-    'ItemTransfer.json' = 'tasks/ItemTransfer.json'
-    'nodes.json'        = 'resource/pipeline/nodes.json'
-    'mxu-MaaEnd.json'   = 'config/mxu-MaaEnd.json'
-}
 
-# 下载阻止状态：blocked 表示当前是否已禁止下载；blockSource 为 'manual' 或 'auto'
+# 下载阻止状态：blocked 表示当前是否已禁止下载；blockSource 为 'manual' 或 'auto'。
+# 状态按 MaaEnd 目录持久化到用户 settings.json 的 cacheBlocks（root -> { source, at }），
+# blocked/blockSource 始终是 BlockStateRoot 对应目录的镜像，切换目录时重新同步。
 $script:blocked = $false
 $script:blockSource = ''
+$script:BlockStateRoot = ''
 # 自动阻止权限不足时只提示一次
 $script:autoBlockWarned = $false
+
+# ---------- 缓存下载阻止状态持久化（settings.json: cacheBlocks） ----------
+
+function Write-CacheBlockLog {
+    param([string]$Message)
+    # 这些辅助函数也会被 gui-settings.test.ps1 单独加载，此时 Write-Log 可能不存在。
+    try {
+        if (Get-Command -Name 'Write-Log' -ErrorAction SilentlyContinue) { Write-Log $Message }
+    } catch { }
+}
+
+function Get-CacheBlockKey {
+    param([string]$Root)
+    $normalized = Normalize-RootPath $Root
+    if ([string]::IsNullOrWhiteSpace($normalized)) { return '' }
+    try {
+        $normalized = Normalize-RootPath ([System.IO.Path]::GetFullPath($normalized))
+    } catch { }
+    return $normalized
+}
+
+function ConvertTo-CacheBlockMap {
+    # settings.json 的 cacheBlocks 经 ConvertFrom-Json 后是 PSCustomObject；统一转为
+    # root -> @{ Source = 'auto'|'manual'; At = '...' } 的 hashtable，无效条目直接忽略。
+    param($Value)
+    $map = @{}
+    if ($null -eq $Value) { return $map }
+    $entries = @()
+    if ($Value -is [System.Collections.IDictionary]) {
+        foreach ($key in $Value.Keys) { $entries += @{ Key = [string]$key; Value = $Value[$key] } }
+    } elseif ($Value -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($property in $Value.PSObject.Properties) { $entries += @{ Key = [string]$property.Name; Value = $property.Value } }
+    } else {
+        return $map
+    }
+    foreach ($entry in $entries) {
+        $key = Get-CacheBlockKey $entry.Key
+        if (-not $key) { continue }
+        $source = ''
+        $at = ''
+        if ($entry.Value -is [System.Collections.IDictionary]) {
+            $source = [string]$entry.Value['source']
+            $at = [string]$entry.Value['at']
+        } elseif ($entry.Value -is [System.Management.Automation.PSCustomObject]) {
+            $source = [string]$entry.Value.source
+            $at = [string]$entry.Value.at
+        } else {
+            continue
+        }
+        $source = $source.Trim().ToLowerInvariant()
+        if ($source -ne 'auto' -and $source -ne 'manual') { continue }
+        $map[$key] = @{ Source = $source; At = $at }
+    }
+    return $map
+}
+
+function Get-CacheBlockState {
+    param([string]$Root)
+    $empty = @{ Blocked = $false; Source = ''; At = '' }
+    $key = Get-CacheBlockKey $Root
+    if (-not $key) { return $empty }
+    $settings = Read-PatcherSettings
+    $map = ConvertTo-CacheBlockMap $settings['cacheBlocks']
+    if (-not $map.ContainsKey($key)) { return $empty }
+    $entry = $map[$key]
+    return @{ Blocked = $true; Source = [string]$entry.Source; At = [string]$entry.At }
+}
+
+function Set-CacheBlockState {
+    # 仅在 Block 成功后调用：写入 root -> { source, at }，保留 lastRoot/CDK 等其它设置。
+    # 返回 $false 时只记录日志；调用方仍会更新内存状态，保证本次运行行为正确。
+    param([string]$Root, [ValidateSet('auto', 'manual')][string]$Source)
+    $key = Get-CacheBlockKey $Root
+    if (-not $key) {
+        Write-CacheBlockLog "错误：MaaEnd 目录无效，无法保存下载阻止状态（$Root）。"
+        return $false
+    }
+    try {
+        $settings = Read-PatcherSettings
+        $map = ConvertTo-CacheBlockMap $settings['cacheBlocks']
+        $map[$key] = @{ Source = $Source; At = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK') }
+        $settings['cacheBlocks'] = $map
+        $settings['updatedAt'] = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
+        if (Write-PatcherSettings -Settings $settings) { return $true }
+        Write-CacheBlockLog "警告：下载阻止状态保存失败（$key，来源 $Source）；本次运行仍按已阻止状态处理，但重启后可能无法恢复自动解除。"
+        return $false
+    } catch {
+        Write-CacheBlockLog "警告：下载阻止状态保存失败（$key，来源 $Source）：$($_.Exception.Message)；本次运行仍按已阻止状态处理。"
+        return $false
+    }
+}
+
+function Clear-CacheBlockState {
+    # 仅在 Unblock/手动恢复成功后调用：只清除该目录的持久化记录，不动其它目录与 lastRoot/CDK。
+    param([string]$Root)
+    $key = Get-CacheBlockKey $Root
+    if (-not $key) { return $false }
+    try {
+        $settings = Read-PatcherSettings
+        $map = ConvertTo-CacheBlockMap $settings['cacheBlocks']
+        if (-not $map.ContainsKey($key)) { return $true }
+        [void]$map.Remove($key)
+        if ($map.Count -gt 0) {
+            $settings['cacheBlocks'] = $map
+        } else {
+            [void]$settings.Remove('cacheBlocks')
+        }
+        $settings['updatedAt'] = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
+        if (Write-PatcherSettings -Settings $settings) { return $true }
+        Write-CacheBlockLog "警告：下载阻止状态清除失败（$key）；本次运行仍按未阻止状态处理，但重启后可能仍残留阻止记录。"
+        return $false
+    } catch {
+        Write-CacheBlockLog "警告：下载阻止状态清除失败（$key）：$($_.Exception.Message)；本次运行仍按未阻止状态处理。"
+        return $false
+    }
+}
+
+function Sync-BlockStateForRoot {
+    # 启动或切换目录时按 settings.json 恢复该目录的内存状态；没有记录即视为未阻止。
+    param([string]$Root)
+    $key = Get-CacheBlockKey $Root
+    $state = Get-CacheBlockState -Root $key
+    $script:BlockStateRoot = $key
+    $script:blocked = [bool]$state.Blocked
+    $script:blockSource = [string]$state.Source
+    return $state
+}
+
+function Get-AutoBlockDecision {
+    # 自动阻止决策：计费网络且未阻止 -> block；非计费网络且来源为 auto -> unblock；manual 不被自动恢复。
+    param([bool]$Blocked, [string]$Source, [bool]$Metered)
+    if ($Metered) {
+        if (-not $Blocked) { return 'block' }
+        return 'none'
+    }
+    if ($Blocked -and $Source -eq 'auto') { return 'unblock' }
+    return 'none'
+}
 
 function Get-JsonFile {
     param([string]$Path)
@@ -453,11 +587,9 @@ function Get-PatchStatus {
         }
     }
 
-    $cfgFile = $null
-    foreach ($candidate in @('config/mxu-MaaEnd.json', 'config/mxu.json')) {
-        $p = Join-Path $Root $candidate
-        if (Test-FilePath $p) { $cfgFile = $p; break }
-    }
+    # 复用统一的 MXU 配置查找（根目录 config 与 assets/config 两种布局），与核心脚本的 getHotkeyConfigFile 保持一致。
+    # 下方的快捷键备份匹配与提示都基于实际命中的 $cfgFile（basename），避免 assets 布局下误判。
+    $cfgFile = Get-MxuConfigFileForRoot -Root $Root -ProjectName (Get-ProjectNameForRoot -Root $Root)
     $cfg = if ($cfgFile) { Get-JsonFile $cfgFile } else { $null }
     if ($cfgFile) { $status.MxuConfigPresent = $true }
     if ($cfg -and $cfg.settings -and $null -ne $cfg.settings.preActionConnectDelaySec) {
@@ -1180,13 +1312,18 @@ function Stop-MaaEndProcess {
 }
 
 function Invoke-AutoBlockCheck {
-    if (-not $chkAutoBlock.Checked) { return }
-
-    $root = $txtRoot.Text.Trim()
+    $root = Normalize-RootPath $txtRoot.Text.Trim()
     if (-not (Test-DirectoryPath $root)) { return }
+    # 防御性同步：目录切换后按该目录的持久化状态恢复内存状态，避免串用上一个目录的阻止状态。
+    if ($script:BlockStateRoot -ine (Get-CacheBlockKey $root)) { [void](Sync-BlockStateForRoot -Root $root) }
 
     $net = Get-NetworkMeteredStatus
     if (-not $net.Available) { return }
+
+    $decision = Get-AutoBlockDecision -Blocked ([bool]$script:blocked) -Source ([string]$script:blockSource) -Metered ([bool]$net.Metered)
+    if ($decision -eq 'none') { return }
+    # 自动恢复不受“自动阻止”开关影响：关闭开关后遗留的 auto 阻止仍应在非计费网络恢复，避免目录长期处于阻止状态。
+    if ($decision -eq 'block' -and -not $chkAutoBlock.Checked) { return }
 
     $scriptPath = Join-Path $script:DefaultRoot 'runtime\MaaEndCacheBlock.ps1'
     if (-not (Test-FilePath $scriptPath)) {
@@ -1200,53 +1337,58 @@ function Invoke-AutoBlockCheck {
     }
     if (-not (Test-FilePath $scriptPath)) { return }
 
-    if ($net.Metered) {
-        if (-not $script:blocked) {
-            if (-not (Test-IsAdministrator)) {
-                if (-not $script:autoBlockWarned) {
-                    $script:autoBlockWarned = $true
-                    $chkAutoBlock.Checked = $false
-                    Write-Log '自动阻止需要管理员权限，已自动关闭自动阻止功能。'
-                    [System.Windows.Forms.MessageBox]::Show(
-                        "自动阻止计费网络下载需要管理员权限。`n当前未以管理员身份运行，已自动关闭该功能。",
-                        '需要管理员',
-                        'OK',
-                        'Warning'
-                    ) | Out-Null
-                }
-                return
+    if ($decision -eq 'block') {
+        if (-not (Test-IsAdministrator)) {
+            if (-not $script:autoBlockWarned) {
+                $script:autoBlockWarned = $true
+                $chkAutoBlock.Checked = $false
+                Write-Log '自动阻止需要管理员权限，已自动关闭自动阻止功能。'
+                [System.Windows.Forms.MessageBox]::Show(
+                    "自动阻止计费网络下载需要管理员权限。`n当前未以管理员身份运行，已自动关闭该功能。",
+                    '需要管理员',
+                    'OK',
+                    'Warning'
+                ) | Out-Null
             }
-            Write-Log '检测到计费网络，正在自动禁止下载更新包...'
-            $result = Invoke-CacheBlockScript -ScriptPath $scriptPath -Action 'Block' -Root $root
-            if ($result.Output) { Write-Log $result.Output }
-            if ($result.ExitCode -eq 0) {
-                $script:blocked = $true
-                $script:blockSource = 'auto'
-                Write-Log '已自动禁止下载更新包。'
-            } else {
-                Write-Log "自动禁止下载更新包失败（退出码 $($result.ExitCode)），将在下次检测时重试。"
+            return
+        }
+        Write-Log '检测到计费网络，正在自动禁止下载更新包...'
+        $result = Invoke-CacheBlockScript -ScriptPath $scriptPath -Action 'Block' -Root $root
+        if ($result.Output) { Write-Log $result.Output }
+        if ($result.ExitCode -eq 0) {
+            # Block 成功后才写持久化状态；即使保存失败，内存状态仍保持正确（仅日志警告）。
+            $script:blocked = $true
+            $script:blockSource = 'auto'
+            $script:BlockStateRoot = Get-CacheBlockKey $root
+            if (-not (Set-CacheBlockState -Root $root -Source 'auto')) {
+                Write-Log '警告：已自动禁止下载更新包，但保存阻止状态失败；本次运行仍保持阻止，重启后可能无法自动恢复。'
             }
+            Write-Log '已自动禁止下载更新包。'
+        } else {
+            Write-Log "自动禁止下载更新包失败（退出码 $($result.ExitCode)），将在下次检测时重试。"
         }
     } else {
-        if ($script:blocked -and $script:blockSource -eq 'auto') {
-            if (-not (Test-IsAdministrator)) {
-                Write-Log '自动恢复失败：当前不是管理员，无法修改写入权限。'
-                return
+        if (-not (Test-IsAdministrator)) {
+            Write-Log '自动恢复失败：当前不是管理员，无法修改写入权限。'
+            return
+        }
+        Write-Log '网络已非计费，正在自动恢复允许下载更新包...'
+        $result = Invoke-CacheBlockScript -ScriptPath $scriptPath -Action 'Unblock' -Root $root
+        if ($result.Output) { Write-Log $result.Output }
+        if ($result.ExitCode -eq 0) {
+            # Unblock 成功后才清除持久化状态；即使保存失败，内存状态也先恢复为未阻止。
+            $script:blocked = $false
+            $script:blockSource = ''
+            $script:BlockStateRoot = Get-CacheBlockKey $root
+            if (-not (Clear-CacheBlockState -Root $root)) {
+                Write-Log '警告：已自动恢复允许下载更新包，但清除持久化阻止状态失败；重启后可能仍残留自动阻止记录。'
             }
-            Write-Log '网络已非计费，正在自动恢复允许下载更新包...'
-            $result = Invoke-CacheBlockScript -ScriptPath $scriptPath -Action 'Unblock' -Root $root
-            if ($result.Output) { Write-Log $result.Output }
-            if ($result.ExitCode -eq 0) {
-                $script:blocked = $false
-                $script:blockSource = ''
-                Write-Log '已自动恢复允许下载更新包。'
-            } else {
-                Write-Log "自动恢复允许下载更新包失败（退出码 $($result.ExitCode)），将在下次检测时重试。"
-            }
+            Write-Log '已自动恢复允许下载更新包。'
+        } else {
+            Write-Log "自动恢复允许下载更新包失败（退出码 $($result.ExitCode)），将在下次检测时重试。"
         }
     }
 }
-
 function Start-MaaEndApp {
     param([string]$Root)
     $Root = Normalize-RootPath $Root
@@ -1290,118 +1432,6 @@ function Start-MaaEndApp {
         Write-Log "错误：启动 MaaEnd.exe 失败：$($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show("启动 MaaEnd.exe 失败：`n$($_.Exception.Message)", 'MaaEnd 补丁工具', 'OK', 'Error') | Out-Null
     }
-}
-
-function Show-RestoreDialog {
-    param([string]$Root)
-    if (-not (Test-DirectoryPath $Root)) {
-        Write-Log "错误：MaaEnd 目录为空或不存在：$Root"
-        [System.Windows.Forms.MessageBox]::Show('MaaEnd 目录为空或不存在，无法还原备份。', '还原备份', 'OK', 'Warning') | Out-Null
-        return
-    }
-    $backupDir = Join-Path $Root 'cache\maaend-patcher-backup'
-    if (-not (Test-DirectoryPath $backupDir)) {
-        [System.Windows.Forms.MessageBox]::Show('没有找到备份目录。', '还原备份', 'OK', 'Information') | Out-Null
-        return
-    }
-
-    $files = Get-ChildItem -LiteralPath $backupDir -File | Sort-Object LastWriteTime -Descending
-    if (-not $files) {
-        [System.Windows.Forms.MessageBox]::Show('备份目录为空。', '还原备份', 'OK', 'Information') | Out-Null
-        return
-    }
-
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = '还原备份'
-    $dlg.Size = New-Object System.Drawing.Size(560, 420)
-    $dlg.StartPosition = 'CenterParent'
-    $dlg.FormBorderStyle = 'FixedDialog'
-    $dlg.MaximizeBox = $false
-    $dlg.MinimizeBox = $false
-
-    $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = '选择要还原的备份（同名文件只显示最新一份）：'
-    $lbl.Location = New-Object System.Drawing.Point(12, 12)
-    $lbl.AutoSize = $true
-    $dlg.Controls.Add($lbl)
-
-    $list = New-Object System.Windows.Forms.ListBox
-    $list.Location = New-Object System.Drawing.Point(12, 40)
-    $list.Size = New-Object System.Drawing.Size(520, 280)
-    $list.SelectionMode = 'One'
-    $dlg.Controls.Add($list)
-
-    $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Text = '还原选中'
-    $btnOk.Location = New-Object System.Drawing.Point(340, 335)
-    $btnOk.Size = New-Object System.Drawing.Size(90, 30)
-    $dlg.Controls.Add($btnOk)
-
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = '取消'
-    $btnCancel.Location = New-Object System.Drawing.Point(442, 335)
-    $btnCancel.Size = New-Object System.Drawing.Size(90, 30)
-    $dlg.Controls.Add($btnCancel)
-
-    # 按原始文件名分组（去掉时间戳前缀），每组取最新一份
-    $groups = @($files | Group-Object { $_.Name -replace '^\d+-', '' } | ForEach-Object {
-        $latest = $_.Group | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        $originalName = $_.Name
-        $rel = $script:BackupTargetMap[$originalName]
-        [PSCustomObject]@{
-            File   = $latest
-            Target = $rel
-            Label  = if ($rel) { "$originalName  ->  $rel" } else { "$($latest.Name)  (未映射)" }
-        }
-    } | Sort-Object Label)
-
-    foreach ($g in $groups) {
-        [void]$list.Items.Add($g.Label)
-    }
-
-    $btnCancel.Add_Click({ $dlg.DialogResult = 'Cancel'; $dlg.Close() })
-    $btnOk.Add_Click({
-        if ($list.SelectedIndex -lt 0) {
-            [System.Windows.Forms.MessageBox]::Show('请先选择一个备份。', '还原备份', 'OK', 'Warning') | Out-Null
-            return
-        }
-        $g = $groups[$list.SelectedIndex]
-        if (-not $g.Target) {
-            [System.Windows.Forms.MessageBox]::Show('该备份无法自动识别目标位置，请手动还原。', '还原备份', 'OK', 'Warning') | Out-Null
-            return
-        }
-        $target = Join-Path $Root $g.Target
-        # 主路径不存在时尝试候选路径（与 patcher 保持一致）
-        if (-not (Test-Path -LiteralPath $target)) {
-            $altCandidates = @()
-            if ($g.Target -eq 'resource/pipeline/nodes.json') {
-                $altCandidates += 'assets/resource/pipeline/nodes.json'
-            } elseif ($g.Target -eq 'config/mxu-MaaEnd.json') {
-                $altCandidates += 'config/mxu.json'
-            }
-            foreach ($c in $altCandidates) {
-                $alt = Join-Path $Root $c
-                if (Test-Path -LiteralPath $alt) { $target = $alt; break }
-            }
-        }
-        $targetDir = Split-Path -Parent $target
-        if (-not (Test-Path -LiteralPath $targetDir)) {
-            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-        }
-        # 还原前先备份当前文件，避免覆盖用户后续修改
-        if (Test-Path -LiteralPath $target) {
-            $beforeName = "before-restore-$(Get-Date -Format 'yyyyMMddHHmmss')-$(Split-Path -Leaf $target)"
-            Copy-Item -LiteralPath $target -Destination (Join-Path $backupDir $beforeName) -Force
-            Write-Log "还原前已备份当前文件：$beforeName"
-        }
-        Copy-Item -LiteralPath $g.File.FullName -Destination $target -Force
-        Write-Log "已还原：$($g.File.Name) -> $($g.Target)"
-        [System.Windows.Forms.MessageBox]::Show("已还原：`n$($g.Target)", '还原备份', 'OK', 'Information') | Out-Null
-        $dlg.DialogResult = 'OK'
-        $dlg.Close()
-    })
-
-    [void]$dlg.ShowDialog()
 }
 
 function Invoke-OneClickRestore {
@@ -1524,6 +1554,8 @@ if (-not $script:ExplicitHomeOverride -and $savedRootInfo.Path) {
     $script:StartupRootMessage = "上次使用的 MaaEnd 目录已不可用，已回退到：$initialTargetRoot（原记录：$($savedRootInfo.Raw)）"
 }
 $txtRoot.Text = $initialTargetRoot
+# 按启动时选定的目录恢复下载阻止状态（重启 GUI 后仍知道该目录曾被自动/手动阻止）。
+[void](Sync-BlockStateForRoot -Root $initialTargetRoot)
 $form.Controls.Add($txtRoot)
 
 $btnBrowse = New-Object System.Windows.Forms.Button
@@ -1770,7 +1802,7 @@ $form.Controls.Add($btnCheckUpdate)
 
 $toolTipUpdate = New-Object System.Windows.Forms.ToolTip
 $toolTipUpdate.SetToolTip($cmbSource, '自动：GitHub → MaaEnd 官网 → Mirror酱；也可单独指定更新方式。')
-$toolTipUpdate.SetToolTip($txtCdk, 'Mirror酱方式需要填写 CDK。CDK 仅随本次检查通过环境变量传递，不保存、不写入日志。')
+$toolTipUpdate.SetToolTip($txtCdk, 'Mirror酱方式需要填写 CDK。CDK 仅通过临时环境变量传给本次检查进程，不写入日志或标准输出。新输入的 CDK 会以 MXU 同款 XOR+Base64 方式混淆保存在用户 settings.json（不是强加密，不写入项目目录或 MaaEnd 目录）；清空输入框并用“自动 / GitHub / MaaEnd 官网”方式检查更新可清除。')
 
 $lblAdmin = New-Object System.Windows.Forms.Label
 $lblAdmin.Text = '权限：检测中...'
@@ -1923,8 +1955,13 @@ $btnBlockDownload.Add_Click({
     $result = Invoke-CacheBlockScript -ScriptPath $blockScript -Action 'Block' -Root $root
     if ($result.Output) { Write-Log $result.Output }
     if ($result.ExitCode -eq 0) {
+        # Block 成功后才写持久化状态；保存失败仅告警，内存状态保持正确。
         $script:blocked = $true
         $script:blockSource = 'manual'
+        $script:BlockStateRoot = Get-CacheBlockKey $root
+        if (-not (Set-CacheBlockState -Root $root -Source 'manual')) {
+            Write-Log '警告：已禁止下载更新包，但保存阻止状态失败；本次运行仍保持阻止，重启后可能无法恢复自动解除。'
+        }
         Write-Log '已禁止下载更新包。'
         $msg = if ($result.Output) { $result.Output } else { '操作完成：已禁止下载更新包。' }
         [System.Windows.Forms.MessageBox]::Show($msg, '禁止下载更新包', 'OK', 'Information') | Out-Null
@@ -1961,8 +1998,13 @@ $btnUnblockDownload.Add_Click({
     $result = Invoke-CacheBlockScript -ScriptPath $blockScript -Action 'Unblock' -Root $root
     if ($result.Output) { Write-Log $result.Output }
     if ($result.ExitCode -eq 0) {
+        # Unblock 成功后才清除持久化状态；保存失败仅告警，内存状态保持正确。
         $script:blocked = $false
         $script:blockSource = ''
+        $script:BlockStateRoot = Get-CacheBlockKey $root
+        if (-not (Clear-CacheBlockState -Root $root)) {
+            Write-Log '警告：已恢复允许下载更新包，但清除持久化阻止状态失败；重启后可能仍残留阻止记录。'
+        }
         Write-Log '已恢复允许下载更新包。'
         $msg = if ($result.Output) { $result.Output } else { '操作完成：已恢复允许下载更新包。' }
         [System.Windows.Forms.MessageBox]::Show($msg, '恢复允许下载更新包', 'OK', 'Information') | Out-Null
@@ -1988,7 +2030,11 @@ $btnUnblockFiles.Add_Click({
     }
 })
 
-$txtRoot.Add_TextChanged({ Update-StatusDisplay -PreserveSelections })
+$txtRoot.Add_TextChanged({
+    # 切换目录时读取该目录自己的持久化阻止状态，避免多目录之间串状态。
+    [void](Sync-BlockStateForRoot -Root $txtRoot.Text)
+    Update-StatusDisplay -PreserveSelections
+})
 
 # 脚本通过 ScriptBlock 执行，顶层变量属于该 ScriptBlock 的本地作用域；
 # 因此用脚本级数组显式保存需要锁定的控件，避免 -Scope Script 找不到它们。
@@ -2016,6 +2062,10 @@ Update-StatusDisplay
 Write-Log 'MaaEnd 补丁管理工具已启动。'
 Write-Log "默认目录：$script:DefaultRoot"
 if ($script:StartupRootMessage) { Write-Log $script:StartupRootMessage }
+if ($script:blocked) {
+    $blockSourceText = if ($script:blockSource -eq 'auto') { '自动' } else { '手动' }
+    Write-Log "已恢复该目录的下载阻止状态（$blockSourceText 阻止）。"
+}
 
 # 自动阻止计费网络下载：默认每 60 秒检查一次，周期可在界面修改
 $script:autoTimer = New-Object System.Windows.Forms.Timer

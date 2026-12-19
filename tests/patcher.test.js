@@ -829,7 +829,7 @@ test('存在 interface.languages 时补充多语言文案，撤销后语言文�
   assert.equal(enPatched['task.Crafting.label'], '🧪Simple Crafting');
   assert.equal(zhPatched['task.PatcherLaunchGamePC.label'], '🚀启动游戏（PC·任务链）');
   assert.equal(zhPatched['task.LegacyCrafting.label'], '🧪简易制作（旧版·通用）');
-  assert.equal(enPatched['task.PatcherLaunchGamePC.label'], '🚀Launch Game (PC · Task Chain)');
+  assert.equal(enPatched['task.PatcherLaunchGamePC.label'], '🚀 Launch Game (PC · Task List)');
   assert.equal(enPatched['task.SimpleProductionBatchStart.label'], '🔨Batch Simple Crafting (Legacy · Universal)');
   assert.equal(enPatched['task.SimpleProductionBatchStart.description'].includes('backpack'), true);
   assert.equal(zhPatched['option.MaaEndPatcherLaunchGamePCRegion.label'], '启动区服（任务链）');
