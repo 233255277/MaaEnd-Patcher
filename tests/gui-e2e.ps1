@@ -9,16 +9,21 @@
     操作真实控件（文本框 ValuePattern、复选框 TogglePattern、下拉框 SelectionItemPattern），
     点击“应用补丁”与“一键还原”，校验界面状态标签、真实文件与生成物，最后关闭并重启验证
      remembered lastRoot 与干净状态，同时验证同一 LOCALAPPDATA 的单实例提示。
-    一次运行依次执行 3 个真实 GUI 场景：
-      A. 主场景（release 根布局）：全量功能（版本调试版/快捷键/滑索/库存转移/任务链启动/等待 10）、
+    一次运行依次执行 4 个真实 GUI 场景：
+      1) 主场景（release 根布局）：全量功能（版本调试版/快捷键/滑索/库存转移/任务链启动/等待 10）、
          应用→断言→一键还原→断言→关闭→重启记住目录且干净→单实例提示→再次关闭；
-      B. assets/config 布局（F-02 回归）：assets/interface.json + assets/config/mxu-MaaEnd.json，
+      2) 扩展场景 A / assets-config（F-02 回归）：assets/interface.json + assets/config/mxu-MaaEnd.json，
          初始识别连接等待 12 秒（输入框 enabled）与快捷键“全局”；UIA 改等待 10 + 勾选快捷键并应用，
          断言 assets/config 写入且校验通过、摘要为“已应用（部分功能）”，一键还原后全部恢复；
-      C. 仅 launch-order 部分功能摘要：仅勾选“解除启动游戏置顶限制”（不改版本、不勾其它功能），
-         应用后 Patched=false/PartialApplied=true → “补丁状态：已应用（部分功能）”，
-         还原后回到“尚未应用”，且生成任务/节点/导入被清理。
-    不读取、不启动、不修改真实 MaaEnd 安装目录；只清理本脚本启动的 GUI 进程与自己的临时目录。
+      3) 扩展场景 B / partial（仅 launch-order 部分功能摘要）：仅勾选“解除启动游戏置顶限制”
+         （不改版本、不勾其它功能），应用后 Patched=false/PartialApplied=true →
+         “补丁状态：已应用（部分功能）”，还原后回到“尚未应用”，生成任务/节点/导入被清理；
+      4) 扩展场景 C / start-stop（v0.2.2 启动 MaaEnd 前停止旧进程）：fixture 内放真实可执行
+         dummy MaaEnd.exe（优先复制系统 notepad.exe；本机 notepad 启动即退出时改用 mstsc.exe/cmd.exe），
+         先启动旧 dummy，再点 GUI“启动 MaaEnd”，断言旧 PID 被结束、日志顺序（启动前检查→检测到旧进程→
+         同步→正在启动 MaaEnd.exe）、新 dummy PID 不同且是带可见窗口的真实进程；只操作 fixture dummy，
+         不碰真实安装；随后清理新 dummy 并关闭 GUI。
+    不读取、不启动、不修改真实 MaaEnd 安装目录；只清理本脚本启动的 GUI 进程、fixture dummy 与自己的临时目录。
     本文件必须保持 UTF-8 BOM（Windows PowerShell 5.1 读取中文字面量所需）。
 
 .PARAMETER ProjectRoot
@@ -47,6 +52,8 @@
         若系统处于计费网络，GUI 启动时的“自动阻止计费网络下载”会改写临时 fixture 的 cache，
         本脚本未针对该场景做断言（会如实失败而不是伪造通过）；
       * 管理员权限可选：非管理员会自动读取并确认“权限提示”。
+      * 场景 4 会短暂显示 fixture dummy 的窗口（notepad 不可用时为 mstsc “远程桌面连接”或 cmd 控制台），
+        并在断言后立即结束该 dummy；若本机 notepad.exe 复制的 MaaEnd.exe 能稳定驻留则优先使用 notepad。
     隔离说明：
       * 只使用 %TEMP%\maaend-gui-e2e-* 下的临时 fixture、临时 LOCALAPPDATA、临时 GUI 副本，
         不读取、不启动、不修改真实 MaaEnd 安装目录；结束时清理自己启动的 GUI 进程与自己的临时目录；
@@ -104,6 +111,8 @@ $script:PermissionDump = ''
 $script:ScenarioStats = New-Object System.Collections.ArrayList
 $script:LastScenarioApplyMs = 0
 $script:LastScenarioRestoreMs = 0
+$script:LastScenarioStartMs = 0
+$script:DummyRoots = New-Object System.Collections.ArrayList
 
 $script:TitleMain = 'MaaEnd 补丁管理工具'
 $script:OriginalImports = @(
@@ -1268,6 +1277,233 @@ function Invoke-PartialFeatureScenario {
 }
 
 # ---------------------------------------------------------------------------
+# 扩展场景 C：启动 MaaEnd 前真实停止旧进程（v0.2.2 Start-MaaEndApp）
+# ---------------------------------------------------------------------------
+# 只查找可执行路径位于 fixture Root 下的 MaaEnd.exe 进程；绝不枚举/结束 fixture 外的同名进程。
+function Get-FixtureMaaEndProcesses {
+    param([string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Root)) { return @() }
+    $prefix = $Root.TrimEnd('\') + '\'
+    return @(Get-CimInstance Win32_Process -Filter "Name='MaaEnd.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+}
+
+function Stop-FixtureDummyProcesses {
+    param([string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Root)) { return }
+    $prefix = $Root.TrimEnd('\') + '\'
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -like 'MaaEnd*' -or $_.Name -like 'MXU*') -and
+        $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    foreach ($p in $procs) {
+        try {
+            Write-Info ("清理 fixture dummy 进程：pid={0} name={1} path={2}" -f $p.ProcessId, $p.Name, $p.ExecutablePath)
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        } catch { }
+    }
+}
+
+# 复制真实系统可执行文件为 <fixture>\MaaEnd.exe 并运行，返回驻留的旧 dummy。
+# 任务示例是 notepad.exe；本机（Windows 11 26100）复制后的 notepad.exe 启动即退出（Store/资源存根），
+# 因此按 notepad.exe → mstsc.exe → cmd.exe 依次尝试，首个能以 MaaEnd.exe 进程名/路径稳定驻留者胜出。
+function Start-FixtureDummyMaaEnd {
+    param([string]$Root)
+    $dest = Join-Path $Root 'MaaEnd.exe'
+    $candidates = @(
+        @{ Label = 'notepad.exe（任务示例）'; Path = (Join-Path $env:WINDIR 'System32\notepad.exe') },
+        @{ Label = 'mstsc.exe'; Path = (Join-Path $env:WINDIR 'System32\mstsc.exe') },
+        @{ Label = 'cmd.exe'; Path = (Join-Path $env:WINDIR 'System32\cmd.exe') }
+    )
+    foreach ($cand in $candidates) {
+        if (-not (Test-Path -LiteralPath $cand.Path -PathType Leaf)) { continue }
+        Copy-Item -LiteralPath $cand.Path -Destination $dest -Force
+        $proc = Start-Process -FilePath $dest -WorkingDirectory $Root -PassThru
+        Start-Sleep -Milliseconds 1500
+        try { $proc.Refresh() } catch { }
+        if ($proc.HasExited) {
+            Write-Info ("dummy 候选 {0} 启动后立即退出（exit={1}），改用下一候选" -f $cand.Label, $proc.ExitCode)
+            continue
+        }
+        $match = @(Get-FixtureMaaEndProcesses -Root $Root | Where-Object { $_.ProcessId -eq $proc.Id })
+        if ($match.Count -eq 1) {
+            Write-Info ("fixture dummy MaaEnd.exe 已启动：来源={0}，pid={1}，Path={2}" -f $cand.Label, $proc.Id, $match[0].ExecutablePath)
+            return [pscustomobject]@{ Proc = $proc; Pid = [int]$proc.Id; SourceLabel = $cand.Label; SourcePath = $cand.Path; ExePath = $dest }
+        }
+        Write-Info ("dummy 候选 {0} 未能以 MaaEnd.exe 进程名/路径稳定驻留，清理后改试下一候选" -f $cand.Label)
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    throw '无法在 fixture 中启动可长期驻留的 dummy MaaEnd.exe（尝试 notepad.exe / mstsc.exe / cmd.exe 均失败）'
+}
+
+function Invoke-StartStopScenario {
+    Write-Step '扩展场景 C：启动 MaaEnd 前停止旧进程（v0.2.2 Start-MaaEndApp）'
+    $base = Join-Path $script:TempBase 'startstop'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    Build-Fixture -Root $root -LocalDir $local
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    [void]$script:DummyRoots.Add($root)
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    $startElapsed = 0
+    $oldDummy = $null
+    try {
+        $zipPath = Join-Path $root 'tasks\setting\Zipline.json'
+        $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+        $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
+        $tempPrefix = $script:TempBase.TrimEnd('\') + '\'
+        # 记录 fixture 之外已有的同名进程（若有），用于证明本次操作不触碰真实安装的 MaaEnd/MXU。
+        $foreignBefore = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Name -like 'MaaEnd*' -or $_.Name -like 'MXU*') -and (-not $_.ExecutablePath -or -not $_.ExecutablePath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+        } | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
+
+        # 1) 先启动旧 dummy：fixture 根目录下的真实可执行 MaaEnd.exe
+        $oldDummy = Start-FixtureDummyMaaEnd -Root $root
+        $oldPid = $oldDummy.Pid
+        $oldStartTime = $oldDummy.Proc.StartTime
+        Add-Pass ("启动场景：旧 dummy MaaEnd.exe 已作为真实进程运行（pid={0}，来源 {1}）" -f $oldPid, $oldDummy.SourceLabel)
+        Assert-True (-not $oldDummy.Proc.HasExited) '启动场景：点击前旧 dummy 进程存活'
+        $oldCim = @(Get-FixtureMaaEndProcesses -Root $root | Where-Object { $_.ProcessId -eq $oldPid })
+        Assert-True (($oldCim.Count -eq 1) -and ($oldCim[0].Name -eq 'MaaEnd.exe') -and ($oldCim[0].ExecutablePath -ieq $oldDummy.ExePath)) '启动场景：旧 dummy 进程名为 MaaEnd.exe 且 Path 在 fixture 根目录下'
+        $dummyExe = $oldDummy.ExePath
+        $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+        Assert-Equal $origFiles.Count 12 '启动场景：fixture 原始文件 11 + dummy MaaEnd.exe = 12 个'
+
+        # 2) 启动 GUI（临时 LOCALAPPDATA/lastRoot 已由 fixture 预置）
+        $start = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+        $guiPid = $start.Proc.Id
+        [void]$script:TrackedPids.Add($guiPid)
+        Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) '启动场景：启动时出现“用户须知”并已点击确定'
+        $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '连接前等待：12 秒') -TimeoutMs 12000 -Message '启动场景初始状态加载'
+        $state = Get-MainState -GuiPid $guiPid
+        Update-StatusLabels -Dump $dump
+        Assert-StatusLabels -Expected $script:InitialExpected -Phase '启动场景初始'
+        Assert-CleanUiState -StateText $state -Phase '启动场景初始'
+        Assert-True (-not $dump.Contains('检测到 MaaEnd/MXU 相关进程正在运行')) '启动场景：仅打开 GUI 不会停止旧 dummy（只有点“启动 MaaEnd”才停止）'
+        Assert-True ([bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) '启动场景：GUI 就绪后旧 dummy 仍在运行'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache'))) '启动场景：点击前 fixture 无 cache'
+
+        # 3) 点击“启动 MaaEnd”：Start-MaaEndApp 应先停旧进程 → Sync-PatchState → 启动新 MaaEnd.exe
+        $clickTime = Get-Date
+        $startWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '启动 MaaEnd') -GuiPid $guiPid
+        Write-Info ("start click: {0}" -f $r)
+        Assert-Contains $r 'CLICKED|启动 MaaEnd' '启动场景：点击“启动 MaaEnd”按钮'
+
+        $newProcInfo = $null
+        $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($waitSw.ElapsedMilliseconds -lt 45000) {
+            $oldAlive = [bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue)
+            $fixtureProcs = @(Get-FixtureMaaEndProcesses -Root $root)
+            $fresh = @($fixtureProcs | Where-Object { $_.ProcessId -ne $oldPid })
+            if ((-not $oldAlive) -and ($fresh.Count -ge 1)) { $newProcInfo = $fresh[0]; break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -eq $newProcInfo) {
+            $cd = ''
+            try { $cd = Get-MainDump -GuiPid $guiPid } catch { }
+            $oldAliveNow = [bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue)
+            throw ("启动场景：等待「旧 dummy 结束 + 新 dummy 启动」超时（oldAlive={0}，fixtureMaaEnd={1}）`n最近日志（尾部）：`n{2}" -f $oldAliveNow, (@(Get-FixtureMaaEndProcesses -Root $root).Count), (Get-DumpLogText -Dump $cd -TailLines 35))
+        }
+        $newPid = [int]$newProcInfo.ProcessId
+        $newStartTime = (Get-Process -Id $newPid -ErrorAction Stop).StartTime
+        $startElapsed = [int]$startWatch.ElapsedMilliseconds
+        Write-Info ("启动场景：旧 dummy 已结束，新 dummy 已启动（oldPid={0} -> newPid={1}，从点击 {2} ms）" -f $oldPid, $newPid, $startElapsed)
+
+        $dump = Wait-MainDump -GuiPid $guiPid -Needles @('启动前检查本目录运行中的 MaaEnd/MXU 相关进程...', '检测到 MaaEnd/MXU 相关进程正在运行（MaaEnd）', '正在启动 MaaEnd.exe ...', '正在执行补丁动作：--version-status=beta, --unblock-files') -TimeoutMs 20000 -Message '启动场景：启动日志（停止旧进程→同步→启动）'
+        $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True', 'STATE|Button|启动 MaaEnd||enabled=True') -TimeoutMs 15000 -Message '启动场景结束后按钮恢复可用'
+        $iCheck = $dump.IndexOf('启动前检查本目录运行中的 MaaEnd/MXU 相关进程...')
+        $iDetect = $dump.IndexOf('检测到 MaaEnd/MXU 相关进程正在运行（MaaEnd）')
+        $iSync = $dump.IndexOf('正在执行补丁动作：--version-status=beta, --unblock-files')
+        $iStart = $dump.IndexOf('正在启动 MaaEnd.exe ...')
+        Assert-True (($iCheck -ge 0) -and ($iDetect -gt $iCheck) -and ($iSync -gt $iDetect) -and ($iStart -gt $iSync)) '启动场景：日志顺序为 启动前检查 → 检测到旧进程 → 同步补丁 → 正在启动 MaaEnd.exe ...'
+        Assert-Contains $dump '启动前检查本目录运行中的 MaaEnd/MXU 相关进程...' '启动场景：日志出现“启动前检查本目录运行中的 MaaEnd/MXU 相关进程...”'
+        Assert-Contains $dump '检测到 MaaEnd/MXU 相关进程正在运行（MaaEnd）' '启动场景：日志出现“检测到 MaaEnd/MXU 相关进程正在运行（MaaEnd）”'
+        Assert-Contains $dump '正在启动 MaaEnd.exe ...' '启动场景：日志出现“正在启动 MaaEnd.exe ...”'
+        Assert-Contains $dump '正在执行补丁动作：--version-status=beta, --unblock-files' '启动场景：停止旧进程后、启动前执行 Sync-PatchState（--version-status=beta, --unblock-files）'
+        Assert-True ((-not $dump.Contains('已中止启动')) -and (-not $dump.Contains('补丁同步未成功')) -and (-not $dump.Contains('补丁同步校验失败')) -and (-not $dump.Contains('[失败]')) -and (-not $dump.Contains('错误：启动 MaaEnd.exe 失败'))) '启动场景：启动日志无中止/同步失败/启动失败'
+
+        # 旧进程已结束、新进程由 GUI 启动且 PID 不同
+        Assert-True (-not [bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) ("启动场景：旧 dummy 进程已被结束（旧 pid={0} 不存在）" -f $oldPid)
+        Assert-True ($newPid -ne $oldPid) ("启动场景：新 dummy PID 与旧 PID 不同（{0} ≠ {1}）" -f $newPid, $oldPid)
+        $cimNew = @(Get-FixtureMaaEndProcesses -Root $root | Where-Object { $_.ProcessId -eq $newPid })
+        Assert-True (($cimNew.Count -eq 1) -and ($cimNew[0].Name -eq 'MaaEnd.exe')) ("启动场景：新进程进程名为 MaaEnd.exe（pid={0}）" -f $newPid)
+        Assert-Equal ([string]$cimNew[0].ExecutablePath) ([string]$dummyExe) '启动场景：新 dummy 的可执行路径仍是 fixture 根目录的 MaaEnd.exe'
+        Assert-True ($newStartTime -gt $oldStartTime) '启动场景：新 dummy 启动时间晚于旧 dummy'
+        $fixtureDummiesNow = @(Get-FixtureMaaEndProcesses -Root $root)
+        Assert-Equal $fixtureDummiesNow.Count 1 '启动场景：fixture 下现在恰好 1 个 MaaEnd.exe 进程（新的）'
+        Assert-Equal ([int]$fixtureDummiesNow[0].ProcessId) $newPid '启动场景：fixture 下仅存的新 MaaEnd.exe 即新 PID'
+
+        # 新 dummy 是真实 GUI 进程：应有可见顶层窗口
+        $winSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $dummyWindows = @()
+        while ($winSw.ElapsedMilliseconds -lt 6000) {
+            $tops = Invoke-Driver -DriverArgs @('list')
+            $dummyWindows = @($tops -split "`r?`n" | Where-Object { $_ -match ("^TOP\|" + $newPid + "\|") })
+            if ($dummyWindows.Count -gt 0) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        Assert-True ($dummyWindows.Count -gt 0) ("启动场景：新 dummy 是带可见窗口的真实 GUI 进程（PID {0} 的顶层窗口：{1}）" -f $newPid, (($dummyWindows[0] -replace '\|', ' / ')))
+
+        # 启动前同步未改动干净配置/状态；无 cache/生成物
+        Update-StatusLabels -Dump $dump
+        Assert-StatusLabels -Expected $script:InitialExpected -Phase '启动场景点击后'
+        Assert-CleanUiState -StateText $state -Phase '启动场景点击后'
+        Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase '启动场景点击后' -What '9 个严格 JSON 均未被启动前同步改动'
+        Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '启动场景点击后：Zipline.json 原字节未改'
+        Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '启动场景点击后：非缓存文件仍为 12 个（11 + dummy MaaEnd.exe）'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache'))) '启动场景点击后：干净状态同步未创建 cache/备份/版本记录'
+        foreach ($rel in @('tasks\MaaEndPatcherLaunchTasks.json', 'resource\MaaEndPatcherLaunchTask.ps1', 'resource\MaaEndPatcherLaunchTask.vbs')) {
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $rel))) ("  └ 未生成 {0}" -f $rel)
+        }
+
+        # 4) 清理新 dummy：只结束已按 fixture 路径校验过的 PID；确认窗口随进程结束
+        $toStop = @(Get-FixtureMaaEndProcesses -Root $root | Where-Object { $_.ProcessId -eq $newPid -and $_.ExecutablePath -ieq $dummyExe })
+        Assert-True ($toStop.Count -eq 1) '启动场景：清理前再次按 fixture 路径校验新 dummy PID，确保只结束自己的 dummy'
+        Stop-Process -Id $newPid -Force -ErrorAction SilentlyContinue
+        $killSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($killSw.ElapsedMilliseconds -lt 8000 -and [bool](Get-Process -Id $newPid -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 150 }
+        Assert-True (-not [bool](Get-Process -Id $newPid -ErrorAction SilentlyContinue)) ("启动场景：新 dummy 进程已结束（pid={0}）" -f $newPid)
+        $remAfterKill = @(Get-FixtureMaaEndProcesses -Root $root)
+        Assert-True ($remAfterKill.Count -eq 0) '启动场景：清理后 fixture 下无残留 MaaEnd.exe 进程'
+        $winSw2 = [System.Diagnostics.Stopwatch]::StartNew()
+        $leftDummyWindows = @()
+        while ($winSw2.ElapsedMilliseconds -lt 5000) {
+            $tops2 = Invoke-Driver -DriverArgs @('list')
+            $leftDummyWindows = @($tops2 -split "`r?`n" | Where-Object { $_ -match ("^TOP\|" + $newPid + "\|") })
+            if ($leftDummyWindows.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        Assert-True ($leftDummyWindows.Count -eq 0) '启动场景：新 dummy 的窗口已随进程结束而关闭'
+
+        # 确认未触碰 fixture 外的同名 MaaEnd/MXU 进程（真实安装不受影响）
+        $foreignAfter = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Name -like 'MaaEnd*' -or $_.Name -like 'MXU*') -and (-not $_.ExecutablePath -or -not $_.ExecutablePath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+        } | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
+        $foreignMissing = @($foreignBefore | Where-Object { $foreignAfter -notcontains $_ })
+        Assert-True ($foreignMissing.Count -eq 0) '启动场景：未结束任何 fixture 外部的同名 MaaEnd/MXU 进程（真实安装不受影响）'
+
+        # 5) 关闭 GUI，核对 lastRoot 与最终干净文件状态
+        Close-GuiMain -Proc $start.Proc
+        Assert-True ($start.Proc.HasExited) '启动场景：GUI 正常退出'
+        $settings = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+        Assert-Equal ([string]$settings.lastRoot) $root '启动场景：退出后 lastRoot = 临时 fixture 目录'
+        Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase '启动场景退出后' -What '9 个严格 JSON 仍与初始快照一致'
+        Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '启动场景退出后：非缓存文件仍为 12 个'
+        $script:LastScenarioStartMs = $startElapsed
+        Write-Info ("启动场景完成：本场景耗时 {0:0.0}s（从点击到旧进程结束+新 dummy 启动 {1} ms）" -f $swScenario.Elapsed.TotalSeconds, $startElapsed)
+    } finally {
+        try { Stop-FixtureDummyProcesses -Root $root } catch { }
+    }
+}
+
+# ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 try {
@@ -1548,25 +1784,33 @@ try {
     Assert-FixtureRestored -Phase '重启后退出'
 
     $mainSec = Get-ElapsedSeconds
-    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'main(release 根布局/全量功能/重启/单实例)'; Assertions = $script:PassCount; Seconds = [math]::Round($mainSec, 1); ApplyMs = $applyMs; RestoreMs = $restoreMs })
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'main(release 根布局/全量功能/重启/单实例)'; Assertions = $script:PassCount; Seconds = [math]::Round($mainSec, 1); ApplyMs = $applyMs; RestoreMs = $restoreMs; StartMs = 0 })
     Write-Step ("主场景通过：{0} 项断言 | {1:0.0}s | 应用 {2}ms | 还原 {3}ms" -f $script:PassCount, $mainSec, $applyMs, $restoreMs)
 
     # ---- 扩展场景 A：assets/config 布局（F-02） ----
     $beforeAssets = $script:PassCount
     $swAssetsScenario = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-AssetsConfigScenario
-    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'assets-config(assets 布局/F-02)'; Assertions = ($script:PassCount - $beforeAssets); Seconds = [math]::Round($swAssetsScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs })
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'assets-config(assets 布局/F-02)'; Assertions = ($script:PassCount - $beforeAssets); Seconds = [math]::Round($swAssetsScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs; StartMs = 0 })
 
     # ---- 扩展场景 B：仅 launch-order 的部分功能摘要 ----
     $beforePartial = $script:PassCount
     $swPartialScenario = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-PartialFeatureScenario
-    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'partial(仅 launch-order 部分功能摘要)'; Assertions = ($script:PassCount - $beforePartial); Seconds = [math]::Round($swPartialScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs })
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'partial(仅 launch-order 部分功能摘要)'; Assertions = ($script:PassCount - $beforePartial); Seconds = [math]::Round($swPartialScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs; StartMs = 0 })
+
+    # ---- 扩展场景 C：启动 MaaEnd 前停止旧进程（v0.2.2 Start-MaaEndApp） ----
+    $beforeStartStop = $script:PassCount
+    $swStartStopScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-StartStopScenario
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'start-stop(启动 MaaEnd 前停止旧进程)'; Assertions = ($script:PassCount - $beforeStartStop); Seconds = [math]::Round($swStartStopScenario.Elapsed.TotalSeconds, 1); ApplyMs = 0; RestoreMs = 0; StartMs = $script:LastScenarioStartMs })
 
     $totalSec = Get-ElapsedSeconds
     Write-Step '全部场景通过'
     foreach ($stat in $script:ScenarioStats) {
-        Write-Host ("[SUMMARY] {0} | {1} 项断言 | {2:0.0}s | 应用 {3}ms | 还原 {4}ms" -f $stat.Name, $stat.Assertions, $stat.Seconds, $stat.ApplyMs, $stat.RestoreMs)
+        $extra = ''
+        if ($stat.StartMs -gt 0) { $extra = (' | 启动 {0}ms' -f $stat.StartMs) }
+        Write-Host ("[SUMMARY] {0} | {1} 项断言 | {2:0.0}s | 应用 {3}ms | 还原 {4}ms{5}" -f $stat.Name, $stat.Assertions, $stat.Seconds, $stat.ApplyMs, $stat.RestoreMs, $extra)
     }
     Write-Host ("[OK] 真实 GUI 端到端回归通过：{0} 项断言 | {1} 个场景 | 总耗时 {2:0.0}s | 工具目录模式 {3}" -f $script:PassCount, $script:ScenarioStats.Count, $totalSec, $script:ToolHomeMode)
     $script:Success = $true
@@ -1590,6 +1834,11 @@ try {
         }
     } catch { }
 } finally {
+    if ($script:DummyRoots) {
+        foreach ($dr in @($script:DummyRoots)) {
+            try { Stop-FixtureDummyProcesses -Root $dr } catch { }
+        }
+    }
     foreach ($proc in @($script:GuiProcs)) {
         try {
             if ($null -ne $proc) {
