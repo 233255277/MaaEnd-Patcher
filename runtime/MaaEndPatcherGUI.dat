@@ -40,6 +40,31 @@ function Get-PatcherSettingsPath {
     return (Join-Path $base 'MaaEndPatcher\settings.json')
 }
 
+function Get-GuiLogPath {
+    # 持久日志：%LOCALAPPDATA%\MaaEndPatcher\logs\gui.log（与 settings.json 同一用户目录）。
+    $base = [string]$env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = [string]$env:APPDATA }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = $script:ToolRoot }
+    return (Join-Path $base 'MaaEndPatcher\logs\gui.log')
+}
+
+function Initialize-GuiLogFile {
+    # 启动时如已有持久日志 > 2MB，轮转为 gui.old.log 后重新开始写；任何失败都静默，不影响界面日志。
+    try {
+        $path = Get-GuiLogPath
+        $dir = Split-Path -Parent $path
+        if (-not (Test-DirectoryPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if ($item -and $item.Length -gt 2MB) {
+                $old = Join-Path $dir 'gui.old.log'
+                if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $path -Destination $old -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+}
+
 function Read-PatcherSettings {
     $path = Get-PatcherSettingsPath
     if (-not (Test-FilePath $path)) { return @{} }
@@ -271,8 +296,16 @@ function Initialize-GuiInstanceLock {
 $script:blocked = $false
 $script:blockSource = ''
 $script:BlockStateRoot = ''
-# 自动阻止权限不足时只提示一次
+# 自动限制权限不足时只提示一次
 $script:autoBlockWarned = $false
+# 自动限制失败暂停键：root + 网络状态；失败后同一状态下不再自动重试，网络变化/手动重新检测/切换目录/勾选变化时清除。
+$script:autoBlockFailedKey = ''
+# 事件驱动检测的一次性去抖 Timer 与网络/代理设置 watcher（启动时创建；无周期轮询）。
+$script:networkDebounceTimer = $null
+$script:NetworkWatcher = $null
+# Node.js 运行时 UI 状态（启动/刷新/安装后由 Update-NodeRuntimeUi 更新；不会自动下载或安装）。
+$script:NodeRuntimeInfo = $null
+$script:toolTipNode = $null
 
 # ---------- 缓存下载阻止状态持久化（settings.json: cacheBlocks） ----------
 
@@ -498,6 +531,61 @@ function Resolve-NodePath {
     $command = Get-Command node.exe -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }
     return $null
+}
+
+function Get-NodeRuntimeInfo {
+    # 只读检查工具 runtime\node.exe：完整包内置 → 显示版本并引导“全局安装”；精简包缺失 → 引导“一键安装（官方下载）”。
+    # 不会自动下载/安装；只有用户点击按钮并在确认框点“是”后，才由 MaaEndInstallNode.ps1 执行安装。
+    param([string]$ToolRoot = $script:DefaultRoot)
+    $nodeExe = ''
+    if (-not [string]::IsNullOrWhiteSpace($ToolRoot)) { $nodeExe = Join-Path $ToolRoot 'runtime\node.exe' }
+    if ($nodeExe -and (Test-FilePath $nodeExe)) {
+        $version = ''
+        try {
+            $fileInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($nodeExe)
+            $version = ([string]$fileInfo.ProductVersion).Trim()
+            if (-not $version) { $version = ([string]$fileInfo.FileVersion).Trim() }
+        } catch { }
+        if (-not $version) { $version = '版本未知' }
+        if ($version -notmatch '^v') { $version = 'v' + $version }
+        return @{
+            Present     = $true
+            NodeExe     = $nodeExe
+            Version     = $version
+            Label       = "Node.js 运行时：完整包内置 $version"
+            ButtonText  = '全局安装 Node.js（使用内置版本）'
+            DialogTitle = '全局安装 Node.js'
+            SuccessTitle = '全局安装 Node.js'
+            ConfirmText = "将使用完整包内置的 Node.js（$version）执行全局安装：`n`n- 安装到当前用户全局目录 %LOCALAPPDATA%\Programs\nodejs；`n- 写入当前用户 PATH（仅当前用户，不修改系统 PATH）；`n- 不需要管理员权限。`n`n是否继续？"
+        }
+    }
+    return @{
+        Present     = $false
+        NodeExe     = ''
+        Version     = ''
+        Label       = 'Node.js 运行时：未安装（精简包）'
+        ButtonText  = '一键安装 Node.js 依赖（官方下载）'
+        DialogTitle = '一键安装 Node.js 依赖（官方下载）'
+        SuccessTitle = '一键安装 Node.js 依赖'
+        ConfirmText = "将从 nodejs.org 官方渠道下载 Node.js 并校验 SHA-256（约 30-40MB，需联网）：`n`n- 安装到本工具 runtime 目录与当前用户全局目录 %LOCALAPPDATA%\Programs\nodejs；`n- 写入当前用户 PATH（仅当前用户，不修改系统 PATH）；`n- 不需要管理员权限；下载、SHA-256 校验或签名校验失败会中止安装。`n`n是否继续？"
+    }
+}
+
+function Update-NodeRuntimeUi {
+    # 启动/刷新/安装后更新 Node.js 运行时状态标签、动态按钮文案与提示；只读检查，不会自动下载或安装。
+    try {
+        $info = Get-NodeRuntimeInfo -ToolRoot $script:DefaultRoot
+        $script:NodeRuntimeInfo = $info
+        if ($script:lblNodeRuntime) { $script:lblNodeRuntime.Text = $info.Label }
+        if ($script:btnNodeInstall) { $script:btnNodeInstall.Text = $info.ButtonText }
+        if ($script:toolTipNode -and $script:btnNodeInstall) {
+            if ($info.Present) {
+                $script:toolTipNode.SetToolTip($script:btnNodeInstall, '把完整包内置的 Node.js 复制到当前用户全局目录并加入当前用户 PATH（仅当前用户，不修改系统 PATH，不需要管理员）。')
+            } else {
+                $script:toolTipNode.SetToolTip($script:btnNodeInstall, '从 nodejs.org 官方下载 Node.js 并校验 SHA-256，安装到工具 runtime 与当前用户全局目录并加入当前用户 PATH（约 30-40MB；仅当前用户，不修改系统 PATH，不需要管理员）。')
+            }
+        }
+    } catch { }
 }
 
 function Get-VersionStatusLabel {
@@ -914,19 +1002,10 @@ function Update-StatusDisplay {
     $script:LastStatusRoot = $normalizedRoot
     [void](Save-RootPath -Root $normalizedRoot)
 
-    # 仅在切换到另一个目录时载入对应 CDK，避免刷新状态覆盖用户正在编辑/清空的输入。
+    # 不自动读取/解密/填入/记录 CDK：启动、切换目录、刷新、应用后都不读取已保存 CDK（只能点“读取已保存 CDK（需确认）”）。
+    # 仅在切换到另一个目录时清空 CDK 输入，避免跨目录残留；不会自动清除已保存的 CDK（需用户点“清除本工具保存的 CDK”）。
     if ($script:LastCdkRoot -ine $normalizedRoot) {
-        $cdkInfo = Get-CdkForRoot -Root $normalizedRoot
-        if ($cdkInfo.Cdk) {
-            $txtCdk.Text = $cdkInfo.Cdk
-            if ($cdkInfo.Source -eq 'mxu') {
-                Write-Log '已从 MXU 配置读取并解密已保存的 CDK，自动填入 CDK 输入框。'
-            } elseif ($cdkInfo.Source -eq 'patcher') {
-                Write-Log '已载入本工具保存的 CDK。'
-            }
-        } elseif ($script:LastCdkRoot) {
-            $txtCdk.Text = ''
-        }
+        $txtCdk.Text = ''
         $script:LastCdkRoot = $normalizedRoot
     }
 
@@ -943,7 +1022,17 @@ function Update-StatusDisplay {
 
 function Write-Log {
     param([string]$Message)
-    $txtLog.AppendText("[$(Get-Date -Format 'HH:mm:ss')] $Message`r`n")
+    $now = Get-Date
+    # UI 日志框保留；同时追加持久日志文件（UTF-8 无 BOM，含日期时间；写失败静默；绝不写入 CDK 等敏感值）。
+    try { $txtLog.AppendText("[$(($now).ToString('HH:mm:ss'))] $Message`r`n") } catch { }
+    try {
+        $path = Get-GuiLogPath
+        $dir = Split-Path -Parent $path
+        if (-not (Test-DirectoryPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [System.IO.File]::AppendAllText($path, "[$($now.ToString('yyyy-MM-dd HH:mm:ss'))] $Message`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        # 持久日志写入失败静默；不影响界面日志。
+    }
 }
 
 function Set-BusyState {
@@ -959,6 +1048,41 @@ function Set-BusyState {
     }
 }
 
+function Get-PlainProcessOutput {
+    # 将子进程失败输出清洗为单行纯文本：去掉 PowerShell 原生 stderr 的 powershell.exe 前缀与调用栈（所在位置/行号/CategoryInfo 等）。
+    # 供缓存脚本与 Node.js 安装脚本失败日志/弹窗共用，绝不显示调用栈。
+    param($Result)
+    $lines = @()
+    $raw = ''
+    if ($Result -and $Result.Output) { $raw = [string]$Result.Output }
+    foreach ($line in @($raw -split '\r?\n')) {
+        $trim = ([string]$line).Trim()
+        if (-not $trim) { continue }
+        $trim = $trim -replace '^powershell(\.exe)?\s*:\s*', ''
+        if ($trim -match '^(所在位置|At line:|\+|CategoryInfo|FullyQualifiedErrorId|RemoteException)') { continue }
+        if ($trim) { $lines += $trim }
+    }
+    $text = ($lines -join ' ').Trim()
+    if (-not $text) {
+        $code = if ($Result) { $Result.ExitCode } else { -1 }
+        $text = "操作失败（退出码 $code）。"
+    }
+    if ($text.Length -gt 500) { $text = $text.Substring(0, 500) + '...' }
+    return $text
+}
+
+function Get-CacheFailureText {
+    param($Result)
+    return (Get-PlainProcessOutput -Result $Result)
+}
+
+function Get-CacheLimitConfirmText {
+    # 诚实说明缓存限制的能力边界：只重定向 cache 并限制 cache 写入，不保证阻止流量消耗。
+    param([switch]$Auto)
+    $intro = if ($Auto) { '勾选“计费网络时限制缓存写入（实验性，默认关闭）”后，检测到计费网络时会自动尝试限制缓存写入。' } else { '即将进行“限制缓存写入（实验性）”。' }
+    return "$intro`n`n- 仅将 cache 子目录重定向到 temp，并限制 cache 目录写入；`n- 需要管理员权限；`n- 遇到合并冲突会中止（不覆盖已有数据）；`n- 不能保证阻止流量消耗：MaaEnd 可能先把更新包下载到内存，或写入其它位置，仍可能消耗流量。`n`n是否继续？"
+}
+
 function Invoke-CacheBlockScript {
     param(
         [string]$ScriptPath,
@@ -970,7 +1094,10 @@ function Invoke-CacheBlockScript {
         # 合并 stderr 时不应因调用方的 ErrorActionPreference=Stop 提前抛出，必须读取真实退出码。
         $ErrorActionPreference = 'Continue'
         $Root = Normalize-RootPath $Root
-        $output = & $script:PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath -Action $Action -MaaEndDir $Root 2>&1 | Out-String
+        # 把 stderr 的 NativeCommandError 转回纯文本（参考 Invoke-CheckUpdate），避免日志/弹窗出现 powershell.exe/所在位置/CategoryInfo 调用栈。
+        $output = & $script:PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath -Action $Action -MaaEndDir $Root 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_.ToString() }
+        } | Out-String
         $exitCode = $LASTEXITCODE
         return [PSCustomObject]@{
             ExitCode = $exitCode
@@ -998,10 +1125,10 @@ function Invoke-Patcher {
     }
     $nodePath = Resolve-NodePath -Root $Root
     if (-not $nodePath) {
-        Write-Log '错误：找不到内置 Node.js 运行时（runtime\node.exe），请重新解压完整发布包。'
+        Write-Log '错误：找不到 Node.js 运行时（runtime\node.exe）。请点击界面上的「一键安装 Node.js 依赖（官方下载）」按钮安装依赖（需用户确认，不会自动下载）。'
         [System.Windows.Forms.MessageBox]::Show(
-            "找不到内置 Node.js 运行时（runtime\node.exe）。`n请重新解压完整的发布包后再试。",
-            'MaaEnd 补丁工具',
+            "找不到 Node.js 运行时（runtime\node.exe）。`n`n请点击界面上的「一键安装 Node.js 依赖（官方下载）」按钮安装依赖（需用户确认，不会自动下载），或重新解压完整发布包后再试。",
+            '缺少 Node.js 运行时',
             'OK',
             'Error'
         ) | Out-Null
@@ -1054,12 +1181,19 @@ function Sync-PatchState {
     }
     $actions = @()
 
-    $statusArg = switch ([string]$cmbVersionStatus.SelectedItem) {
-        '公测版' { 'beta' }
-        '调试版' { 'debug' }
-        default  { 'stable' }
+    # 版本状态支持“不修改（保持原版本）”：选它时不追加 --version-status，也不做版本校验。
+    $selectedVersionStatus = [string]$cmbVersionStatus.SelectedItem
+    $keepVersion = ($selectedVersionStatus -eq '不修改（保持原版本）')
+    if (-not $keepVersion) {
+        $statusArg = switch ($selectedVersionStatus) {
+            '公测版' { 'beta' }
+            '调试版' { 'debug' }
+            default  { 'stable' }
+        }
+        $actions += "--version-status=$statusArg"
+    } else {
+        Write-Log '版本状态：不修改（保持原版本），跳过版本切换与版本校验。'
     }
-    $actions += "--version-status=$statusArg"
 
     $teleportEnabled = ($s.AutoTeleport -like '已恢复*') -and ($s.NodesReady -eq '已就绪')
     # 勾选状态一律幂等重放，即使状态文本漏检了 pipeline 节点也能自动修复；取消勾选时才撤销。
@@ -1131,7 +1265,7 @@ function Sync-PatchState {
 
     # 每次应用/启动都顺带清除下载来源阻止标记（Mark of the Web），
     # 避免 MaaEnd 更新或重新解压后又被 Windows 视为不受信任。
-    # （原基于 $actions.Count 判断“无动作”的日志分支，在 --version-status 始终追加后恒不可达，已移除。）
+    # （原基于 $actions.Count 判断“无动作”的日志分支恒不可达，已移除。）
     $actions += '--unblock-files'
     if (-not (Invoke-Patcher -Root $Root -Actions $actions)) {
         return $false
@@ -1141,10 +1275,12 @@ function Sync-PatchState {
     # 同步后重新读取实际状态，逐项核对是否达到界面选择，未达成则明确失败并阻止启动。
     $after = Get-PatchStatus -Root $Root
     $problems = @()
-    $expectedVersionLabel = [string]$cmbVersionStatus.SelectedItem
-    $actualVersionLabel = Get-VersionStatusLabel -Version $after.Version
-    if ($actualVersionLabel -ne $expectedVersionLabel) {
-        $problems += "版本状态应为「$expectedVersionLabel」，实际为「$actualVersionLabel」"
+    if (-not $keepVersion) {
+        $expectedVersionLabel = [string]$cmbVersionStatus.SelectedItem
+        $actualVersionLabel = Get-VersionStatusLabel -Version $after.Version
+        if ($actualVersionLabel -ne $expectedVersionLabel) {
+            $problems += "版本状态应为「$expectedVersionLabel」，实际为「$actualVersionLabel」"
+        }
     }
 
     $teleportNow = ($after.AutoTeleport -like '已恢复*') -and ($after.NodesReady -eq '已就绪')
@@ -1203,7 +1339,8 @@ function Invoke-CheckUpdate {
         [string]$Root,
         [string]$Channel,
         [string]$Source,
-        [string]$Cdk
+        [string]$Cdk,
+        [bool]$RememberCdk = $false
     )
     $Root = Normalize-RootPath $Root
     if (-not (Find-InterfacePath -Root $Root)) {
@@ -1221,9 +1358,9 @@ function Invoke-CheckUpdate {
     }
     $cdkText = if ($Cdk) { $Cdk.Trim() } else { '' }
     if ($sourceArg -eq 'mirror' -and -not $cdkText) {
-        Write-Log '使用 Mirror酱方式检查更新需要提供 CDK，请先在 CDK 输入框填写。'
+        Write-Log '使用 Mirror酱方式检查更新需要提供 CDK：请手动填写，或先点“读取已保存 CDK（需确认）”（不会自动读取）。'
         [System.Windows.Forms.MessageBox]::Show(
-            "使用 Mirror酱（CDK）方式检查更新需要提供 CDK。`n请在 CDK 输入框填写你的 Mirror酱 CDK 后重试。",
+            "使用 Mirror酱（CDK）方式检查更新需要提供 CDK。`n`n请在 CDK 输入框手动填写，或点击「读取已保存 CDK（需确认）」按钮（不会自动读取）。",
             '需要 CDK',
             'OK',
             'Warning'
@@ -1231,14 +1368,14 @@ function Invoke-CheckUpdate {
         return
     }
 
-    # 记住用户输入的 CDK：采用与 MXU 官方相同的 XOR + Base64 方案保存在用户设置中，
-    # 不写入项目目录/日志；清空输入并用非 Mirror 方式检查时清除本工具保存的 CDK。
-    if ($cdkText) {
-        if (-not (Save-CdkForRoot -Root $Root -Cdk $cdkText)) {
+    # CDK 授权：默认不保存。只有用户手动输入了 CDK 且勾选“记住 CDK（混淆保存）”时，才以 MXU 同款 XOR+Base64
+    # 混淆保存在用户 settings.json（不写入日志/项目目录/MaaEnd 目录）；空白不再自动清除已保存的 CDK。
+    if ($cdkText -and $RememberCdk) {
+        if (Save-CdkForRoot -Root $Root -Cdk $cdkText) {
+            Write-Log '已按“记住 CDK（混淆保存）”选项保存 CDK 到用户设置文件。'
+        } else {
             Write-Log '提示：无法保存 CDK 到用户设置文件（不影响本次检查）。'
         }
-    } elseif ($sourceArg -ne 'mirror') {
-        [void](Clear-StoredCdkForRoot)
     }
 
     # 计费网络提醒
@@ -1258,10 +1395,10 @@ function Invoke-CheckUpdate {
 
     $nodePath = Resolve-NodePath -Root $Root
     if (-not $nodePath) {
-        Write-Log '错误：找不到内置 Node.js 运行时（runtime\node.exe），请重新解压完整发布包。'
+        Write-Log '错误：找不到 Node.js 运行时（runtime\node.exe）。请点击界面上的「一键安装 Node.js 依赖（官方下载）」按钮安装依赖（需用户确认，不会自动下载）。'
         [System.Windows.Forms.MessageBox]::Show(
-            "找不到内置 Node.js 运行时（runtime\node.exe）。`n请重新解压完整的发布包后再试。",
-            'MaaEnd 补丁工具',
+            "找不到 Node.js 运行时（runtime\node.exe）。`n`n请点击界面上的「一键安装 Node.js 依赖（官方下载）」按钮安装依赖（需用户确认，不会自动下载），或重新解压完整发布包后再试。",
+            '缺少 Node.js 运行时',
             'OK',
             'Error'
         ) | Out-Null
@@ -1279,21 +1416,15 @@ function Invoke-CheckUpdate {
     }
 
     $argList = @($script, $Root)
-    # 中文频道名 -> MirrorChyan 频道参数
-    $channelArg = ''
-    switch ($Channel) {
-        '正式版' { $channelArg = 'stable' }
-        '公测版' { $channelArg = 'beta' }
-        default  { $channelArg = '' }
-    }
-    if ($channelArg) {
-        $argList += $channelArg
-    }
+    # 更新频道仅正式版 / 公测版（已移除“自动”频道），始终显式传 stable/beta。
+    $isBetaChannel = ($Channel -eq '公测版')
+    $channelArg = if ($isBetaChannel) { 'beta' } else { 'stable' }
+    $argList += $channelArg
     if ($sourceArg -ne 'auto') {
         $argList += @('--source', $sourceArg)
     }
 
-    $channelDisplay = if ($Channel -and $Channel -ne '自动') { $Channel } else { '自动' }
+    $channelDisplay = if ($isBetaChannel) { '公测版' } else { '正式版' }
     Write-Log "正在检查更新（频道：$channelDisplay，方式：$sourceDisplay）..."
     $prevEncoding = [Console]::OutputEncoding
     $prevCdkEnv = [Environment]::GetEnvironmentVariable('MIRRORCHYAN_CDK', 'Process')
@@ -1489,7 +1620,7 @@ function Stop-MaaEndProcess {
 function Invoke-AutoBlockCheck {
     $root = Normalize-RootPath $txtRoot.Text.Trim()
     if (-not (Test-DirectoryPath $root)) { return }
-    # 防御性同步：目录切换后按该目录的持久化状态恢复内存状态，避免串用上一个目录的阻止状态。
+    # 防御性同步：目录切换后按该目录的持久化状态恢复内存状态，避免串用上一个目录的限制状态。
     if ($script:BlockStateRoot -ine (Get-CacheBlockKey $root)) { [void](Sync-BlockStateForRoot -Root $root) }
 
     $net = Get-NetworkMeteredStatus
@@ -1497,8 +1628,12 @@ function Invoke-AutoBlockCheck {
 
     $decision = Get-AutoBlockDecision -Blocked ([bool]$script:blocked) -Source ([string]$script:blockSource) -Metered ([bool]$net.Metered)
     if ($decision -eq 'none') { return }
-    # 自动恢复不受“自动阻止”开关影响：关闭开关后遗留的 auto 阻止仍应在非计费网络恢复，避免目录长期处于阻止状态。
+    # 自动恢复不受“计费网络时限制缓存写入”开关影响：关闭开关后遗留的 auto 限制仍应在非计费网络恢复，避免目录长期处于限制状态。
     if ($decision -eq 'block' -and -not $chkAutoBlock.Checked) { return }
+
+    # 自动失败暂停：同一目录 + 同一网络状态下失败后不再自动重试，直到网络变化/手动重新检测/切换目录/勾选变化清除该键。
+    $stateKey = (Get-CacheBlockKey $root) + '|' + ([string]$net.Metered)
+    if ($script:autoBlockFailedKey -and $script:autoBlockFailedKey -eq $stateKey) { return }
 
     $scriptPath = Join-Path $script:DefaultRoot 'runtime\MaaEndCacheBlock.ps1'
     if (-not (Test-FilePath $scriptPath)) {
@@ -1517,9 +1652,9 @@ function Invoke-AutoBlockCheck {
             if (-not $script:autoBlockWarned) {
                 $script:autoBlockWarned = $true
                 $chkAutoBlock.Checked = $false
-                Write-Log '自动阻止需要管理员权限，已自动关闭自动阻止功能。'
+                Write-Log '自动限制缓存写入需要管理员权限，已自动关闭该功能。'
                 [System.Windows.Forms.MessageBox]::Show(
-                    "自动阻止计费网络下载需要管理员权限。`n当前未以管理员身份运行，已自动关闭该功能。",
+                    "自动限制缓存写入需要管理员权限。`n当前未以管理员身份运行，已自动关闭该功能。",
                     '需要管理员',
                     'OK',
                     'Warning'
@@ -1527,42 +1662,207 @@ function Invoke-AutoBlockCheck {
             }
             return
         }
-        Write-Log '检测到计费网络，正在自动禁止下载更新包...'
+        Write-Log '检测到计费网络，正在自动尝试限制缓存写入（实验性；仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗——MaaEnd 可能先下载到内存或写入其它位置）...'
         $result = Invoke-CacheBlockScript -ScriptPath $scriptPath -Action 'Block' -Root $root
-        if ($result.Output) { Write-Log $result.Output }
         if ($result.ExitCode -eq 0) {
-            # Block 成功后才写持久化状态；即使保存失败，内存状态仍保持正确（仅日志警告）。
+            $script:autoBlockFailedKey = ''
+            # 限制成功后才写持久化状态；即使保存失败，内存状态仍保持正确（仅日志警告）。
             $script:blocked = $true
             $script:blockSource = 'auto'
             $script:BlockStateRoot = Get-CacheBlockKey $root
             if (-not (Set-CacheBlockState -Root $root -Source 'auto')) {
-                Write-Log '警告：已自动禁止下载更新包，但保存阻止状态失败；本次运行仍保持阻止，重启后可能无法自动恢复。'
+                Write-Log '警告：已自动限制缓存写入，但保存缓存限制状态失败；本次运行仍保持限制，重启后可能无法自动恢复。'
             }
-            Write-Log '已自动禁止下载更新包。'
+            Write-Log '已自动限制缓存写入（实验性；仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗）。'
         } else {
-            Write-Log "自动禁止下载更新包失败（退出码 $($result.ExitCode)），将在下次检测时重试。"
+            # 只记一条清晰的日志（纯文本错误 + 暂停说明），不弹循环弹窗、不自动重复尝试。
+            $script:autoBlockFailedKey = $stateKey
+            $detail = Get-CacheFailureText -Result $result
+            Write-Log "自动限制缓存写入失败（退出码 $($result.ExitCode)）：$detail 已暂停自动重试，请手动处理冲突目录后点「重新检测网络」或手动限制。"
         }
     } else {
         if (-not (Test-IsAdministrator)) {
-            Write-Log '自动恢复失败：当前不是管理员，无法修改写入权限。'
+            Write-Log '自动恢复缓存写入失败：当前不是管理员，无法修改写入权限。'
             return
         }
-        Write-Log '网络已非计费，正在自动恢复允许下载更新包...'
+        Write-Log '网络已非计费，正在自动恢复缓存写入...'
         $result = Invoke-CacheBlockScript -ScriptPath $scriptPath -Action 'Unblock' -Root $root
-        if ($result.Output) { Write-Log $result.Output }
         if ($result.ExitCode -eq 0) {
-            # Unblock 成功后才清除持久化状态；即使保存失败，内存状态也先恢复为未阻止。
+            $script:autoBlockFailedKey = ''
+            # 恢复成功后才清除持久化状态；即使保存失败，内存状态也先恢复为未限制。
             $script:blocked = $false
             $script:blockSource = ''
             $script:BlockStateRoot = Get-CacheBlockKey $root
             if (-not (Clear-CacheBlockState -Root $root)) {
-                Write-Log '警告：已自动恢复允许下载更新包，但清除持久化阻止状态失败；重启后可能仍残留自动阻止记录。'
+                Write-Log '警告：已自动恢复缓存写入，但清除持久化缓存限制状态失败；重启后可能仍残留自动限制记录。'
             }
-            Write-Log '已自动恢复允许下载更新包。'
+            Write-Log '已自动恢复缓存写入。'
         } else {
-            Write-Log "自动恢复允许下载更新包失败（退出码 $($result.ExitCode)），将在下次检测时重试。"
+            $script:autoBlockFailedKey = $stateKey
+            $detail = Get-CacheFailureText -Result $result
+            Write-Log "自动恢复缓存写入失败（退出码 $($result.ExitCode)）：$detail 已暂停自动重试，请手动处理冲突目录后点「重新检测网络」或手动恢复缓存写入。"
         }
     }
+}
+# 事件式网络监听：NetworkChange 网络地址/可用性事件 + HKCU Internet Settings 代理注册表变化（RegNotifyChangeKeyValue）。
+# 后台线程/系统事件只通过 SynchronizationContext 回 UI 线程调用 Start-AutoBlockDebounce（700ms 单次去抖），不做周期轮询。
+$script:NetworkWatcherSource = @'
+using System;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public sealed class MaaEndNetworkWatcher : IDisposable
+{
+    private readonly SynchronizationContext _sync;
+    private readonly Action _onChanged;
+    private readonly string _registrySubKey;
+    private readonly object _gate = new object();
+    private readonly ManualResetEvent _stopEvent = new ManualResetEvent(false);
+    private Thread _registryThread;
+    private bool _started;
+    private bool _disposed;
+    private int _changeCount;
+    private const int HKEY_CURRENT_USER = unchecked((int)0x80000001);
+    private const int KEY_NOTIFY = 0x0010;
+    private const int REG_NOTIFY_CHANGE_NAME = 0x00000001;
+    private const int REG_NOTIFY_CHANGE_LAST_SET = 0x00000004;
+    private const string DefaultInternetSettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int RegOpenKeyEx(IntPtr hKey, string lpSubKey, int ulOptions, int samDesired, out IntPtr phkResult);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern int RegNotifyChangeKeyValue(IntPtr hKey, bool bWatchSubtree, int dwNotifyFilter, IntPtr hEvent, bool fAsynchronous);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern int RegCloseKey(IntPtr hKey);
+
+    public MaaEndNetworkWatcher(SynchronizationContext sync, Action onChanged)
+        : this(sync, onChanged, DefaultInternetSettingsKey)
+    {
+    }
+
+    public MaaEndNetworkWatcher(SynchronizationContext sync, Action onChanged, string registrySubKey)
+    {
+        _sync = sync;
+        _onChanged = onChanged;
+        _registrySubKey = string.IsNullOrEmpty(registrySubKey) ? DefaultInternetSettingsKey : registrySubKey;
+    }
+
+    public int ChangeCount
+    {
+        get { return Interlocked.CompareExchange(ref _changeCount, 0, 0); }
+    }
+
+    public void Start()
+    {
+        lock (_gate)
+        {
+            if (_started || _disposed) { return; }
+            _started = true;
+            NetworkChange.NetworkAddressChanged += HandleNetworkEvent;
+            NetworkChange.NetworkAvailabilityChanged += HandleNetworkEvent;
+            _registryThread = new Thread(RegistryLoop);
+            _registryThread.IsBackground = true;
+            _registryThread.Name = "MaaEndNetworkWatcherRegistry";
+            _registryThread.Start();
+        }
+    }
+
+    private void HandleNetworkEvent(object sender, EventArgs e)
+    {
+        Notify();
+    }
+
+    private void Notify()
+    {
+        if (_disposed) { return; }
+        Interlocked.Increment(ref _changeCount);
+        SynchronizationContext sync = _sync;
+        Action callback = _onChanged;
+        if (callback == null) { return; }
+        try
+        {
+            if (sync != null)
+            {
+                sync.Post(delegate(object state) { try { callback(); } catch { } }, null);
+            }
+            else
+            {
+                callback();
+            }
+        }
+        catch { }
+    }
+
+    private void RegistryLoop()
+    {
+        IntPtr hKey = IntPtr.Zero;
+        ManualResetEvent signal = new ManualResetEvent(false);
+        try
+        {
+            if (RegOpenKeyEx(new IntPtr(HKEY_CURRENT_USER), _registrySubKey, 0, KEY_NOTIFY, out hKey) != 0) { return; }
+            while (!_stopEvent.WaitOne(0))
+            {
+                int filter = REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME;
+                int rc = RegNotifyChangeKeyValue(hKey, false, filter, signal.SafeWaitHandle.DangerousGetHandle(), true);
+                if (rc != 0) { break; }
+                int idx = WaitHandle.WaitAny(new WaitHandle[] { signal, _stopEvent });
+                if (idx == 1) { break; }
+                if (idx == 0)
+                {
+                    signal.Reset();
+                    Notify();
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (hKey != IntPtr.Zero) { try { RegCloseKey(hKey); } catch { } }
+            try { signal.Close(); } catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) { return; }
+            _disposed = true;
+            try { NetworkChange.NetworkAddressChanged -= HandleNetworkEvent; } catch { }
+            try { NetworkChange.NetworkAvailabilityChanged -= HandleNetworkEvent; } catch { }
+            try { _stopEvent.Set(); } catch { }
+            try { if (_registryThread != null && _registryThread.IsAlive) { _registryThread.Join(1000); } } catch { }
+            try { _stopEvent.Close(); } catch { }
+        }
+    }
+}
+'@
+
+function Initialize-NetworkWatcher {
+    # 创建并启动事件监听（网络地址/可用性 + 代理设置注册表）。失败只记录日志，仍可手动“重新检测网络”。
+    try {
+        if ($script:NetworkWatcher) { return }
+        if (-not ('MaaEndNetworkWatcher' -as [type])) {
+            Add-Type -TypeDefinition $script:NetworkWatcherSource
+        }
+        $sync = [System.Threading.SynchronizationContext]::Current
+        if (-not $sync) { $sync = New-Object System.Windows.Forms.WindowsFormsSynchronizationContext }
+        $script:NetworkWatcher = [MaaEndNetworkWatcher]::new($sync, [Action]{ Start-AutoBlockDebounce })
+        $script:NetworkWatcher.Start()
+    } catch {
+        $script:NetworkWatcher = $null
+        Write-Log "事件式网络监听初始化失败：$($_.Exception.Message)（仍可点「重新检测网络」手动检查）"
+    }
+}
+
+function Start-AutoBlockDebounce {
+    # 事件（网络/代理设置/目录/勾选变化）只安排一次 700ms 去抖检测；Timer 触发后立即 Stop，不是周期轮询。
+    if (-not $script:networkDebounceTimer) { return }
+    try {
+        $script:networkDebounceTimer.Stop()
+        $script:networkDebounceTimer.Start()
+    } catch { }
 }
 function Start-MaaEndApp {
     param([string]$Root)
@@ -1704,7 +2004,7 @@ if (-not (Initialize-GuiInstanceLock)) { exit }
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'MaaEnd 补丁管理工具'
-$form.Size = New-Object System.Drawing.Size(720, 728)
+$form.Size = New-Object System.Drawing.Size(720, 800)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -1732,7 +2032,7 @@ if (-not $script:ExplicitHomeOverride -and $savedRootInfo.Path) {
     $script:StartupRootMessage = "上次使用的 MaaEnd 目录已不可用，已回退到：$initialTargetRoot（原记录：$($savedRootInfo.Raw)）"
 }
 $txtRoot.Text = $initialTargetRoot
-# 按启动时选定的目录恢复下载阻止状态（重启 GUI 后仍知道该目录曾被自动/手动阻止）。
+# 按启动时选定的目录恢复缓存限制状态（重启 GUI 后仍知道该目录曾被自动/手动限制）。
 [void](Sync-BlockStateForRoot -Root $initialTargetRoot)
 $form.Controls.Add($txtRoot)
 
@@ -1818,14 +2118,14 @@ $grpStatus.Controls.Add($lblVersionStatus)
 
 $cmbVersionStatus = New-Object System.Windows.Forms.ComboBox
 $cmbVersionStatus.DropDownStyle = 'DropDownList'
-$cmbVersionStatus.Items.AddRange(@('正式版', '公测版', '调试版'))
+$cmbVersionStatus.Items.AddRange(@('正式版', '公测版', '调试版', '不修改（保持原版本）'))
 $cmbVersionStatus.Location = New-Object System.Drawing.Point(404, 46)
-$cmbVersionStatus.Size = New-Object System.Drawing.Size(112, 25)
+$cmbVersionStatus.Size = New-Object System.Drawing.Size(165, 25)
 $cmbVersionStatus.SelectedItem = '正式版'
 $grpStatus.Controls.Add($cmbVersionStatus)
 
 $toolTipVersionStatus = New-Object System.Windows.Forms.ToolTip
-$toolTipVersionStatus.SetToolTip($cmbVersionStatus, '正式版：vX.Y.Z；公测版：vX.Y.Z-beta.N；调试版：vX.Y.Z-custom.N（MXU 会禁用自动更新）。后续可随时切换回来。')
+$toolTipVersionStatus.SetToolTip($cmbVersionStatus, '正式版：vX.Y.Z；公测版：vX.Y.Z-beta.N；调试版：vX.Y.Z-custom.N（MXU 会禁用自动更新）；不修改（保持原版本）：不改写 interface.json 的 version，并跳过版本切换与版本校验。后续可随时切换。')
 
 $chkTeleport = New-Object System.Windows.Forms.CheckBox
 $chkTeleport.Text = '库存转移移除强制传送'
@@ -1897,41 +2197,53 @@ $txtLog.Location = New-Object System.Drawing.Point(12, 22)
 $txtLog.Size = New-Object System.Drawing.Size(640, 141)
 $grpLog.Controls.Add($txtLog)
 
-# 按钮
+# 按钮行：应用 / 启动 / 还原 / 打开 MaaEnd 目录 / 刷新 / 打开日志
 $btnApply = New-Object System.Windows.Forms.Button
 $btnApply.Text = '应用补丁'
 $btnApply.Location = New-Object System.Drawing.Point(12, 525)
-$btnApply.Size = New-Object System.Drawing.Size(110, 35)
+$btnApply.Size = New-Object System.Drawing.Size(100, 35)
 $form.Controls.Add($btnApply)
 
 $btnStart = New-Object System.Windows.Forms.Button
 $btnStart.Text = '启动 MaaEnd'
-$btnStart.Location = New-Object System.Drawing.Point(132, 525)
-$btnStart.Size = New-Object System.Drawing.Size(110, 35)
+$btnStart.Location = New-Object System.Drawing.Point(122, 525)
+$btnStart.Size = New-Object System.Drawing.Size(100, 35)
 $form.Controls.Add($btnStart)
 
 $btnRestore = New-Object System.Windows.Forms.Button
 $btnRestore.Text = '一键还原'
-$btnRestore.Location = New-Object System.Drawing.Point(252, 525)
-$btnRestore.Size = New-Object System.Drawing.Size(110, 35)
+$btnRestore.Location = New-Object System.Drawing.Point(232, 525)
+$btnRestore.Size = New-Object System.Drawing.Size(100, 35)
 $form.Controls.Add($btnRestore)
 
 $toolTipRestore = New-Object System.Windows.Forms.ToolTip
 $toolTipRestore.SetToolTip($btnRestore, '一键撤销本工具的全部补丁，并清理生成的任务/Pipeline 文件、导入与版本记录；不需要逐个选择备份文件。保留 MaaEnd 自身更新与备份目录。')
 
 $btnOpen = New-Object System.Windows.Forms.Button
-$btnOpen.Text = '打开目录'
-$btnOpen.Location = New-Object System.Drawing.Point(372, 525)
+$btnOpen.Text = '打开 MaaEnd 目录'
+$btnOpen.Location = New-Object System.Drawing.Point(342, 525)
 $btnOpen.Size = New-Object System.Drawing.Size(110, 35)
 $form.Controls.Add($btnOpen)
 
+$toolTipOpenDir = New-Object System.Windows.Forms.ToolTip
+$toolTipOpenDir.SetToolTip($btnOpen, '打开上方“MaaEnd 目录”文本框中填写的 MaaEnd 安装目录（不是本工具所在目录）。')
+
 $btnRefresh = New-Object System.Windows.Forms.Button
 $btnRefresh.Text = '刷新状态'
-$btnRefresh.Location = New-Object System.Drawing.Point(492, 525)
-$btnRefresh.Size = New-Object System.Drawing.Size(110, 35)
+$btnRefresh.Location = New-Object System.Drawing.Point(462, 525)
+$btnRefresh.Size = New-Object System.Drawing.Size(90, 35)
 $form.Controls.Add($btnRefresh)
 
-# 第二行：检查更新
+$btnLog = New-Object System.Windows.Forms.Button
+$btnLog.Text = '打开日志'
+$btnLog.Location = New-Object System.Drawing.Point(562, 525)
+$btnLog.Size = New-Object System.Drawing.Size(100, 35)
+$form.Controls.Add($btnLog)
+
+$toolTipLog = New-Object System.Windows.Forms.ToolTip
+$toolTipLog.SetToolTip($btnLog, "打开持久日志文件：$(Get-GuiLogPath)")
+
+# 第二行：检查更新（频道仅正式版 / 公测版）
 $lblChannel = New-Object System.Windows.Forms.Label
 $lblChannel.Text = '更新频道：'
 $lblChannel.Location = New-Object System.Drawing.Point(12, 580)
@@ -1940,98 +2252,144 @@ $form.Controls.Add($lblChannel)
 
 $cmbChannel = New-Object System.Windows.Forms.ComboBox
 $cmbChannel.DropDownStyle = 'DropDownList'
-$cmbChannel.Items.AddRange(@('自动', '正式版', '公测版'))
+$cmbChannel.Items.AddRange(@('正式版', '公测版'))
 $cmbChannel.Location = New-Object System.Drawing.Point(78, 576)
-$cmbChannel.Size = New-Object System.Drawing.Size(86, 25)
-$cmbChannel.SelectedItem = '自动'
+$cmbChannel.Size = New-Object System.Drawing.Size(84, 25)
+$cmbChannel.SelectedItem = '正式版'
 $form.Controls.Add($cmbChannel)
 
 $lblSource = New-Object System.Windows.Forms.Label
 $lblSource.Text = '更新方式：'
-$lblSource.Location = New-Object System.Drawing.Point(172, 580)
+$lblSource.Location = New-Object System.Drawing.Point(170, 580)
 $lblSource.AutoSize = $true
 $form.Controls.Add($lblSource)
 
 $cmbSource = New-Object System.Windows.Forms.ComboBox
 $cmbSource.DropDownStyle = 'DropDownList'
 $cmbSource.Items.AddRange(@('自动', 'GitHub', 'MaaEnd 官网', 'Mirror酱（CDK）'))
-$cmbSource.Location = New-Object System.Drawing.Point(240, 576)
-$cmbSource.Size = New-Object System.Drawing.Size(124, 25)
+$cmbSource.Location = New-Object System.Drawing.Point(236, 576)
+$cmbSource.Size = New-Object System.Drawing.Size(116, 25)
 $cmbSource.SelectedItem = '自动'
 $form.Controls.Add($cmbSource)
 
 $lblCdk = New-Object System.Windows.Forms.Label
 $lblCdk.Text = 'CDK：'
-$lblCdk.Location = New-Object System.Drawing.Point(370, 580)
+$lblCdk.Location = New-Object System.Drawing.Point(360, 580)
 $lblCdk.AutoSize = $true
 $form.Controls.Add($lblCdk)
 
 $txtCdk = New-Object System.Windows.Forms.TextBox
-$txtCdk.Location = New-Object System.Drawing.Point(410, 576)
-$txtCdk.Size = New-Object System.Drawing.Size(136, 25)
+$txtCdk.Location = New-Object System.Drawing.Point(398, 576)
+$txtCdk.Size = New-Object System.Drawing.Size(126, 25)
 $txtCdk.UseSystemPasswordChar = $true
 $form.Controls.Add($txtCdk)
 
 $btnCheckUpdate = New-Object System.Windows.Forms.Button
 $btnCheckUpdate.Text = '检查更新'
-$btnCheckUpdate.Location = New-Object System.Drawing.Point(552, 570)
-$btnCheckUpdate.Size = New-Object System.Drawing.Size(110, 35)
+$btnCheckUpdate.Location = New-Object System.Drawing.Point(532, 571)
+$btnCheckUpdate.Size = New-Object System.Drawing.Size(130, 35)
 $form.Controls.Add($btnCheckUpdate)
 
+# CDK 授权行：默认不保存；读取/清除都必须先确认；不会自动读取或自动清除。
+$chkRememberCdk = New-Object System.Windows.Forms.CheckBox
+$chkRememberCdk.Text = '记住 CDK（混淆保存）'
+$chkRememberCdk.Location = New-Object System.Drawing.Point(12, 608)
+$chkRememberCdk.AutoSize = $true
+$chkRememberCdk.Checked = $false
+$form.Controls.Add($chkRememberCdk)
+
+$btnLoadCdk = New-Object System.Windows.Forms.Button
+$btnLoadCdk.Text = '读取已保存 CDK（需确认）'
+$btnLoadCdk.Location = New-Object System.Drawing.Point(172, 604)
+$btnLoadCdk.Size = New-Object System.Drawing.Size(170, 26)
+$form.Controls.Add($btnLoadCdk)
+
+$btnClearCdk = New-Object System.Windows.Forms.Button
+$btnClearCdk.Text = '清除本工具保存的 CDK'
+$btnClearCdk.Location = New-Object System.Drawing.Point(348, 604)
+$btnClearCdk.Size = New-Object System.Drawing.Size(170, 26)
+$form.Controls.Add($btnClearCdk)
+
 $toolTipUpdate = New-Object System.Windows.Forms.ToolTip
-$toolTipUpdate.SetToolTip($cmbSource, '自动：GitHub → MaaEnd 官网 → Mirror酱；也可单独指定更新方式。')
-$toolTipUpdate.SetToolTip($txtCdk, 'Mirror酱方式需要填写 CDK。CDK 仅通过临时环境变量传给本次检查进程，不写入日志或标准输出。新输入的 CDK 会以 MXU 同款 XOR+Base64 方式混淆保存在用户 settings.json（不是强加密，不写入项目目录或 MaaEnd 目录）；清空输入框并用“自动 / GitHub / MaaEnd 官网”方式检查更新可清除。')
+$toolTipUpdate.SetToolTip($cmbSource, '更新方式“自动”：GitHub → MaaEnd 官网 → Mirror酱 依次回退；也可单独指定更新方式。')
+$toolTipUpdate.SetToolTip($cmbChannel, '更新频道：正式版（默认）或公测版；已移除“自动”频道。')
+$toolTipUpdate.SetToolTip($txtCdk, 'Mirror酱方式需要填写 CDK。CDK 仅通过临时环境变量传给本次检查进程，不写入日志或标准输出。默认不保存；只有手动输入并勾选“记住 CDK（混淆保存）”时，才会以 MXU 同款 XOR+Base64 方式混淆保存在用户 settings.json（不是强加密，不写入项目目录或 MaaEnd 目录）。可用“读取已保存 CDK（需确认）”读取、“清除本工具保存的 CDK”清除；不会自动读取或自动清除。')
+$toolTipUpdate.SetToolTip($chkRememberCdk, '默认不勾选。勾选后，本次手动输入的 CDK 才会以 MXU 同款 XOR+Base64 方式混淆保存在用户 settings.json（不是强加密，不写入日志、项目目录或 MaaEnd 目录）；不勾选则不保存。')
+$toolTipUpdate.SetToolTip($btnLoadCdk, '点击后先确认，再从该目录的 MXU 配置或本工具设置中读取并解密已保存的 CDK，填入输入框；不会自动读取，读取结果不写入日志。')
+$toolTipUpdate.SetToolTip($btnClearCdk, '点击后先确认，再清除本工具保存在用户 settings.json 中的 CDK 并清空输入框；不会修改 MXU 配置。')
 
-$lblAdmin = New-Object System.Windows.Forms.Label
-$lblAdmin.Text = '权限：检测中...'
-$lblAdmin.Location = New-Object System.Drawing.Point(500, 667)
-$lblAdmin.AutoSize = $true
-$form.Controls.Add($lblAdmin)
-
-# 第三行：下载控制（手动阻止）
+# 第三行：缓存控制（实验性；诚实说明能力边界）
 $lblBlock = New-Object System.Windows.Forms.Label
-$lblBlock.Text = '下载控制：'
-$lblBlock.Location = New-Object System.Drawing.Point(12, 623)
+$lblBlock.Text = '缓存控制：'
+$lblBlock.Location = New-Object System.Drawing.Point(12, 648)
 $lblBlock.AutoSize = $true
 $form.Controls.Add($lblBlock)
 
 $btnBlockDownload = New-Object System.Windows.Forms.Button
-$btnBlockDownload.Text = '禁止下载更新包'
-$btnBlockDownload.Location = New-Object System.Drawing.Point(90, 615)
-$btnBlockDownload.Size = New-Object System.Drawing.Size(130, 35)
+$btnBlockDownload.Text = '限制缓存写入（实验性）'
+$btnBlockDownload.Location = New-Object System.Drawing.Point(78, 640)
+$btnBlockDownload.Size = New-Object System.Drawing.Size(150, 30)
 $form.Controls.Add($btnBlockDownload)
 
 $btnUnblockDownload = New-Object System.Windows.Forms.Button
-$btnUnblockDownload.Text = '恢复允许下载更新包'
-$btnUnblockDownload.Location = New-Object System.Drawing.Point(230, 615)
-$btnUnblockDownload.Size = New-Object System.Drawing.Size(150, 35)
+$btnUnblockDownload.Text = '恢复缓存写入'
+$btnUnblockDownload.Location = New-Object System.Drawing.Point(232, 640)
+$btnUnblockDownload.Size = New-Object System.Drawing.Size(100, 30)
 $form.Controls.Add($btnUnblockDownload)
 
 $btnUnblockFiles = New-Object System.Windows.Forms.Button
 $btnUnblockFiles.Text = '解除文件阻止标记'
-$btnUnblockFiles.Location = New-Object System.Drawing.Point(400, 615)
-$btnUnblockFiles.Size = New-Object System.Drawing.Size(160, 35)
+$btnUnblockFiles.Location = New-Object System.Drawing.Point(336, 640)
+$btnUnblockFiles.Size = New-Object System.Drawing.Size(130, 30)
 $form.Controls.Add($btnUnblockFiles)
 
-# 第四行：自动阻止计费网络下载
+$lblAdmin = New-Object System.Windows.Forms.Label
+$lblAdmin.Text = '权限：检测中...'
+$lblAdmin.Location = New-Object System.Drawing.Point(520, 648)
+$lblAdmin.AutoSize = $true
+$form.Controls.Add($lblAdmin)
+
+$toolTipCache = New-Object System.Windows.Forms.ToolTip
+$toolTipCache.SetToolTip($btnBlockDownload, '实验性：仅将 cache 的 config_backup、maaend-patcher-backup、webview_data、record 重定向到 temp，并限制 cache 目录写入。不能保证阻止流量消耗（MaaEnd 可能先把更新包下载到内存或写入其它位置）；需要管理员权限；遇到合并冲突会中止且不修改任何文件。')
+$toolTipCache.SetToolTip($btnUnblockDownload, '恢复 cache 写入权限，并把 temp 中重定向的数据移回 cache。')
+$toolTipCache.SetToolTip($btnUnblockFiles, '检查并解除 MaaEnd 与补丁工具自身文件的 Windows 下载来源阻止标记（Mark of the Web）。')
+
+# 第四行：事件驱动网络检测 + 自动限制开关（默认关闭）
+$btnRecheckNetwork = New-Object System.Windows.Forms.Button
+$btnRecheckNetwork.Text = '重新检测网络'
+$btnRecheckNetwork.Location = New-Object System.Drawing.Point(12, 676)
+$btnRecheckNetwork.Size = New-Object System.Drawing.Size(110, 28)
+$form.Controls.Add($btnRecheckNetwork)
+
+$toolTipRecheck = New-Object System.Windows.Forms.ToolTip
+$toolTipRecheck.SetToolTip($btnRecheckNetwork, '立即重新检测当前网络是否计费并刷新状态；同时清除“自动限制失败已暂停”的状态。')
+
 $chkAutoBlock = New-Object System.Windows.Forms.CheckBox
-$chkAutoBlock.Text = '自动阻止计费网络下载'
-$chkAutoBlock.Location = New-Object System.Drawing.Point(12, 663)
+$chkAutoBlock.Text = '计费网络时限制缓存写入（实验性，默认关闭）'
+$chkAutoBlock.Location = New-Object System.Drawing.Point(132, 680)
 $chkAutoBlock.AutoSize = $true
-$chkAutoBlock.Checked = $true
+$chkAutoBlock.Checked = $false
 $form.Controls.Add($chkAutoBlock)
 
-$lblAutoInterval = New-Object System.Windows.Forms.Label
-$lblAutoInterval.Text = '检测周期(秒)'
-$lblAutoInterval.Location = New-Object System.Drawing.Point(220, 667)
-$lblAutoInterval.AutoSize = $true
-$form.Controls.Add($lblAutoInterval)
+$toolTipCache.SetToolTip($chkAutoBlock, '实验性且默认关闭：勾选后，在计费网络事件或启动检测时自动尝试限制缓存写入。仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗；需要管理员权限；遇到合并冲突会中止并暂停自动重试，请手动处理冲突目录后点「重新检测网络」或手动限制。')
 
-$txtAutoInterval = New-Object System.Windows.Forms.TextBox
-$txtAutoInterval.Text = '60'
-$txtAutoInterval.Location = New-Object System.Drawing.Point(310, 663)
-$txtAutoInterval.Size = New-Object System.Drawing.Size(50, 23)
-$form.Controls.Add($txtAutoInterval)
+# 第五行：Node.js 运行时状态 + 动态安装按钮（完整包：全局安装内置版本；精简包：官方下载安装；需用户确认，不会自动下载）
+$lblNodeRuntime = New-Object System.Windows.Forms.Label
+$lblNodeRuntime.Text = 'Node.js 运行时：检测中...'
+$lblNodeRuntime.Location = New-Object System.Drawing.Point(12, 716)
+$lblNodeRuntime.AutoSize = $true
+$form.Controls.Add($lblNodeRuntime)
+
+$btnNodeInstall = New-Object System.Windows.Forms.Button
+$btnNodeInstall.Text = '检查 Node.js 运行时...'
+$btnNodeInstall.Location = New-Object System.Drawing.Point(300, 708)
+$btnNodeInstall.Size = New-Object System.Drawing.Size(260, 28)
+$form.Controls.Add($btnNodeInstall)
+
+$toolTipNodeStatus = New-Object System.Windows.Forms.ToolTip
+$toolTipNodeStatus.SetToolTip($lblNodeRuntime, 'Node.js 运行时来自工具 runtime\node.exe（完整包内置）；精简包可点右侧按钮一键安装（需用户点击并确认，不会自动下载）。')
+$script:toolTipNode = New-Object System.Windows.Forms.ToolTip
+$script:toolTipNode.SetToolTip($btnNodeInstall, '安装 Node.js 运行时（需用户确认，不会自动下载）。')
 
 # 事件
 $btnBrowse.Add_Click({
@@ -2092,11 +2450,88 @@ $btnOpen.Add_Click({
     try {
         Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$root`""
     } catch {
-        Write-Log "错误：无法打开目录：$($_.Exception.Message)"
+        Write-Log "错误：无法打开 MaaEnd 目录：$($_.Exception.Message)"
     }
 })
 
-$btnRefresh.Add_Click({ Update-StatusDisplay })
+$btnLog.Add_Click({
+    try {
+        $logPath = Get-GuiLogPath
+        $logDir = Split-Path -Parent $logPath
+        if (-not (Test-DirectoryPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+        if (-not (Test-FilePath $logPath)) { [System.IO.File]::WriteAllText($logPath, '', (New-Object System.Text.UTF8Encoding($false))) }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$logPath`""
+    } catch {
+        Write-Log "错误：无法打开日志文件：$($_.Exception.Message)"
+    }
+})
+
+$btnRefresh.Add_Click({
+    Update-StatusDisplay
+    # 刷新状态时同时更新 Node.js 运行时标签/按钮（只读检查，不会自动下载）。
+    Update-NodeRuntimeUi
+})
+
+$btnNodeInstall.Add_Click({
+    # 只在用户点击并在确认框点“是”后调用 runtime\MaaEndInstallNode.ps1；绝不自动下载/安装。
+    try {
+        $info = Get-NodeRuntimeInfo -ToolRoot $script:DefaultRoot
+        $choice = [System.Windows.Forms.MessageBox]::Show($info.ConfirmText, $info.DialogTitle, 'YesNo', 'Question')
+        if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+            Write-Log '用户取消 Node.js 运行时安装。'
+            return
+        }
+        $installScript = Join-Path $script:DefaultRoot 'runtime\MaaEndInstallNode.ps1'
+        if (-not (Test-FilePath $installScript)) {
+            Write-Log '错误：找不到 runtime\MaaEndInstallNode.ps1，无法安装 Node.js 运行时。'
+            [System.Windows.Forms.MessageBox]::Show(
+                '找不到 runtime\MaaEndInstallNode.ps1，请确认工具文件完整。',
+                $info.DialogTitle,
+                'OK',
+                'Error'
+            ) | Out-Null
+            return
+        }
+        Write-Log "正在安装 Node.js 运行时（$($info.Label)）..."
+        $ErrorActionPreference = 'Continue'
+        Set-BusyState $true
+        try {
+            # 把 stderr 的 ErrorRecord 转回纯文本（参考 Invoke-CheckUpdate），避免日志/弹窗出现 powershell.exe/所在位置/CategoryInfo 调用栈。
+            $installOutput = & $script:PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $installScript -ToolRoot $script:DefaultRoot -Mode Auto 2>&1 | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_.ToString() }
+            } | Out-String
+            $installExitCode = $LASTEXITCODE
+        } finally {
+            Set-BusyState $false
+        }
+        $installResult = [PSCustomObject]@{ ExitCode = $installExitCode; Output = ([string]$installOutput).Trim() }
+        $plain = Get-PlainProcessOutput -Result $installResult
+        if ($installExitCode -eq 0) {
+            Write-Log "Node.js 运行时安装完成：$plain"
+            Update-NodeRuntimeUi
+            [System.Windows.Forms.MessageBox]::Show(
+                "安装完成。`n`n$plain",
+                $info.SuccessTitle,
+                'OK',
+                'Information'
+            ) | Out-Null
+        } else {
+            Write-Log "Node.js 运行时安装失败（退出码 $installExitCode）：$plain"
+            [System.Windows.Forms.MessageBox]::Show($plain, $info.DialogTitle, 'OK', 'Warning') | Out-Null
+        }
+    } catch {
+        $detail = $_.Exception.Message
+        Write-Log "Node.js 运行时安装失败：$detail"
+        [System.Windows.Forms.MessageBox]::Show($detail, 'Node.js 运行时', 'OK', 'Warning') | Out-Null
+    }
+})
+
+$btnRecheckNetwork.Add_Click({
+    $script:autoBlockFailedKey = ''
+    Write-Log '手动重新检测网络...'
+    Update-StatusDisplay -PreserveSelections
+    Invoke-AutoBlockCheck
+})
 
 $btnCheckUpdate.Add_Click({
     $root = Get-ValidRootFromUi
@@ -2104,7 +2539,60 @@ $btnCheckUpdate.Add_Click({
     $channel = [string]$cmbChannel.SelectedItem
     $source = [string]$cmbSource.SelectedItem
     $cdk = $txtCdk.Text
-    Invoke-CheckUpdate -Root $root -Channel $channel -Source $source -Cdk $cdk
+    Invoke-CheckUpdate -Root $root -Channel $channel -Source $source -Cdk $cdk -RememberCdk ([bool]$chkRememberCdk.Checked)
+})
+
+$btnLoadCdk.Add_Click({
+    $root = Get-ValidRootFromUi
+    if (-not $root) { return }
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        "将从该目录的 MXU 配置（config\mxu-*.json）或本工具设置中读取并解密已保存的 CDK，填入上方 CDK 输入框。`n`n读取结果不会写入日志；CDK 仅会通过临时环境变量传给本次检查进程。是否继续？",
+        '读取已保存 CDK（需确认）',
+        'YesNo',
+        'Question'
+    )
+    if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-Log '用户取消读取已保存 CDK。'
+        return
+    }
+    $cdkInfo = Get-CdkForRoot -Root $root
+    if ($cdkInfo.Cdk) {
+        $txtCdk.Text = $cdkInfo.Cdk
+        Write-Log '经用户确认已从 MXU/本工具设置读取 CDK（不写入日志）。'
+    } else {
+        Write-Log '未找到已保存的 CDK（MXU 配置与本工具设置均无可用记录）。'
+        [System.Windows.Forms.MessageBox]::Show(
+            "未找到已保存的 CDK。`n`n请手动填写，或确认 MXU 已保存过 Mirror酱 CDK。",
+            '读取已保存 CDK',
+            'OK',
+            'Information'
+        ) | Out-Null
+    }
+})
+
+$btnClearCdk.Add_Click({
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        "将清除本工具在用户 settings.json 中保存的 CDK，并清空 CDK 输入框。`n`n不会修改 MXU 配置文件，也不会删除 MXU 中保存的 CDK。是否继续？",
+        '清除本工具保存的 CDK',
+        'YesNo',
+        'Question'
+    )
+    if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-Log '用户取消清除本工具保存的 CDK。'
+        return
+    }
+    $txtCdk.Text = ''
+    if (Clear-StoredCdkForRoot) {
+        Write-Log '已清除本工具保存的 CDK（未修改 MXU 配置）。'
+    } else {
+        Write-Log '清除本工具保存的 CDK 失败（无法写入用户设置文件）。'
+        [System.Windows.Forms.MessageBox]::Show(
+            '清除本工具保存的 CDK 失败：无法写入用户设置文件。',
+            '清除本工具保存的 CDK',
+            'OK',
+            'Warning'
+        ) | Out-Null
+    }
 })
 
 $btnBlockDownload.Add_Click({
@@ -2125,28 +2613,38 @@ $btnBlockDownload.Add_Click({
         }
     }
     if (-not (Test-FilePath $blockScript)) {
-        Write-Log '错误：找不到 MaaEndCacheBlock.ps1，无法执行禁止下载更新包操作。'
-        [System.Windows.Forms.MessageBox]::Show('找不到 MaaEndCacheBlock.ps1，请确认脚本文件完整。', '禁止下载更新包', 'OK', 'Error') | Out-Null
+        Write-Log '错误：找不到 MaaEndCacheBlock.ps1，无法执行限制缓存写入操作。'
+        [System.Windows.Forms.MessageBox]::Show('找不到 MaaEndCacheBlock.ps1，请确认脚本文件完整。', '限制缓存写入（实验性）', 'OK', 'Error') | Out-Null
         return
     }
-    Write-Log '正在禁止下载更新包（重定向缓存并禁止 cache 写入）...'
+    $choice = [System.Windows.Forms.MessageBox]::Show(
+        (Get-CacheLimitConfirmText),
+        '限制缓存写入（实验性）',
+        'YesNo',
+        'Warning'
+    )
+    if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-Log '用户取消限制缓存写入。'
+        return
+    }
+    $script:autoBlockFailedKey = ''
+    Write-Log '正在限制缓存写入（实验性：仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗——MaaEnd 可能先下载到内存或写入其它位置）...'
     $result = Invoke-CacheBlockScript -ScriptPath $blockScript -Action 'Block' -Root $root
-    if ($result.Output) { Write-Log $result.Output }
     if ($result.ExitCode -eq 0) {
-        # Block 成功后才写持久化状态；保存失败仅告警，内存状态保持正确。
+        # 限制成功后才写持久化状态；保存失败仅告警，内存状态保持正确。
         $script:blocked = $true
         $script:blockSource = 'manual'
         $script:BlockStateRoot = Get-CacheBlockKey $root
         if (-not (Set-CacheBlockState -Root $root -Source 'manual')) {
-            Write-Log '警告：已禁止下载更新包，但保存阻止状态失败；本次运行仍保持阻止，重启后可能无法恢复自动解除。'
+            Write-Log '警告：已限制缓存写入，但保存缓存限制状态失败；本次运行仍保持限制，重启后可能无法自动恢复。'
         }
-        Write-Log '已禁止下载更新包。'
-        $msg = if ($result.Output) { $result.Output } else { '操作完成：已禁止下载更新包。' }
-        [System.Windows.Forms.MessageBox]::Show($msg, '禁止下载更新包', 'OK', 'Information') | Out-Null
+        Write-Log '已限制缓存写入（实验性；仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗）。'
+        $msg = "操作完成：已限制缓存写入（实验性；仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗——MaaEnd 可能先下载到内存或写入其它位置）。`n`n重定向数据目录：$root\temp"
+        [System.Windows.Forms.MessageBox]::Show($msg, '限制缓存写入（实验性）', 'OK', 'Information') | Out-Null
     } else {
-        Write-Log "禁止下载更新包失败（退出码 $($result.ExitCode)）。"
-        $msg = if ($result.Output) { $result.Output } else { "操作失败（退出码 $($result.ExitCode)）。" }
-        [System.Windows.Forms.MessageBox]::Show($msg, '禁止下载更新包', 'OK', 'Warning') | Out-Null
+        $detail = Get-CacheFailureText -Result $result
+        Write-Log "限制缓存写入失败（退出码 $($result.ExitCode)）：$detail"
+        [System.Windows.Forms.MessageBox]::Show($detail, '限制缓存写入（实验性）', 'OK', 'Warning') | Out-Null
     }
 })
 
@@ -2168,28 +2666,27 @@ $btnUnblockDownload.Add_Click({
         }
     }
     if (-not (Test-FilePath $blockScript)) {
-        Write-Log '错误：找不到 MaaEndCacheBlock.ps1，无法执行恢复下载更新包操作。'
-        [System.Windows.Forms.MessageBox]::Show('找不到 MaaEndCacheBlock.ps1，请确认脚本文件完整。', '恢复允许下载更新包', 'OK', 'Error') | Out-Null
+        Write-Log '错误：找不到 MaaEndCacheBlock.ps1，无法执行恢复缓存写入操作。'
+        [System.Windows.Forms.MessageBox]::Show('找不到 MaaEndCacheBlock.ps1，请确认脚本文件完整。', '恢复缓存写入', 'OK', 'Error') | Out-Null
         return
     }
-    Write-Log '正在恢复允许下载更新包...'
+    $script:autoBlockFailedKey = ''
+    Write-Log '正在恢复缓存写入...'
     $result = Invoke-CacheBlockScript -ScriptPath $blockScript -Action 'Unblock' -Root $root
-    if ($result.Output) { Write-Log $result.Output }
     if ($result.ExitCode -eq 0) {
-        # Unblock 成功后才清除持久化状态；保存失败仅告警，内存状态保持正确。
+        # 恢复成功后才清除持久化状态；保存失败仅告警，内存状态保持正确。
         $script:blocked = $false
         $script:blockSource = ''
         $script:BlockStateRoot = Get-CacheBlockKey $root
         if (-not (Clear-CacheBlockState -Root $root)) {
-            Write-Log '警告：已恢复允许下载更新包，但清除持久化阻止状态失败；重启后可能仍残留阻止记录。'
+            Write-Log '警告：已恢复缓存写入，但清除持久化缓存限制状态失败；重启后可能仍残留限制记录。'
         }
-        Write-Log '已恢复允许下载更新包。'
-        $msg = if ($result.Output) { $result.Output } else { '操作完成：已恢复允许下载更新包。' }
-        [System.Windows.Forms.MessageBox]::Show($msg, '恢复允许下载更新包', 'OK', 'Information') | Out-Null
+        Write-Log '已恢复缓存写入。'
+        [System.Windows.Forms.MessageBox]::Show('操作完成：已恢复缓存写入。', '恢复缓存写入', 'OK', 'Information') | Out-Null
     } else {
-        Write-Log "恢复允许下载更新包失败（退出码 $($result.ExitCode)）。"
-        $msg = if ($result.Output) { $result.Output } else { "操作失败（退出码 $($result.ExitCode)）。" }
-        [System.Windows.Forms.MessageBox]::Show($msg, '恢复允许下载更新包', 'OK', 'Warning') | Out-Null
+        $detail = Get-CacheFailureText -Result $result
+        Write-Log "恢复缓存写入失败（退出码 $($result.ExitCode)）：$detail"
+        [System.Windows.Forms.MessageBox]::Show($detail, '恢复缓存写入', 'OK', 'Warning') | Out-Null
     }
 })
 
@@ -2208,21 +2705,52 @@ $btnUnblockFiles.Add_Click({
     }
 })
 
+$script:autoBlockConfirmGuard = $false
+$chkAutoBlock.Add_CheckedChanged({
+    # 勾选/取消变化时清除自动失败暂停键。
+    $script:autoBlockFailedKey = ''
+    if ($script:autoBlockConfirmGuard) { return }
+    if (-not $chkAutoBlock.Checked) {
+        Write-Log '已取消“计费网络时限制缓存写入（实验性）”。'
+        return
+    }
+    $script:autoBlockConfirmGuard = $true
+    try {
+        $choice = [System.Windows.Forms.MessageBox]::Show(
+            (Get-CacheLimitConfirmText -Auto),
+            '计费网络时限制缓存写入（实验性）',
+            'YesNo',
+            'Warning'
+        )
+        if ($choice -ne [System.Windows.Forms.DialogResult]::Yes) {
+            $chkAutoBlock.Checked = $false
+            Write-Log '用户未确认风险说明，已保持“计费网络时限制缓存写入”为关闭状态。'
+            return
+        }
+        Write-Log '已勾选“计费网络时限制缓存写入（实验性，默认关闭）”；该功能不能保证阻止流量消耗。'
+        Start-AutoBlockDebounce
+    } finally {
+        $script:autoBlockConfirmGuard = $false
+    }
+})
+
 $txtRoot.Add_TextChanged({
-    # 切换目录时读取该目录自己的持久化阻止状态，避免多目录之间串状态。
+    # 切换目录时读取该目录自己的持久化缓存限制状态，避免多目录之间串状态；清除自动失败暂停键。
+    $script:autoBlockFailedKey = ''
     [void](Sync-BlockStateForRoot -Root $txtRoot.Text)
     Update-StatusDisplay -PreserveSelections
+    Start-AutoBlockDebounce
 })
 
 # 脚本通过 ScriptBlock 执行，顶层变量属于该 ScriptBlock 的本地作用域；
 # 因此用脚本级数组显式保存需要锁定的控件，避免 -Scope Script 找不到它们。
-$script:BusyControls = @($btnApply, $btnStart, $btnRestore, $btnRefresh, $btnCheckUpdate, $btnBlockDownload, $btnUnblockDownload, $btnUnblockFiles)
+$script:BusyControls = @($btnApply, $btnStart, $btnRestore, $btnRefresh, $btnCheckUpdate, $btnBlockDownload, $btnUnblockDownload, $btnUnblockFiles, $btnRecheckNetwork, $btnLoadCdk, $btnClearCdk, $btnLog, $btnNodeInstall)
 
 # 初始化
 # 启动时检查管理员权限
 if (-not (Test-IsAdministrator)) {
     [System.Windows.Forms.MessageBox]::Show(
-        "当前不是以 Windows 管理员身份运行。`n`n本工具无需管理员权限也能正常运行，但是阻止下载以及关闭进程功能不可用。",
+        "当前不是以 Windows 管理员身份运行。`n`n本工具无需管理员权限也能正常运行，但是缓存限制以及关闭进程功能不可用。",
         '权限提示',
         'OK',
         'Warning'
@@ -2230,46 +2758,56 @@ if (-not (Test-IsAdministrator)) {
 }
 
 [System.Windows.Forms.MessageBox]::Show(
-    "用户须知：`n`n本补丁的开发初衷，是因为 MaaEnd 开发者精力有限，有些功能没有精力优化。本工具用于帮助优化以下问题：`n`n1. 本工具中所指的「管理员」，指的不是《明日方舟：终末地》中所指的管理员，而是 Windows 系统下的管理员。该工具无需管理员权限也能正常运行，但是阻止下载以及关闭进程功能不可用。`n2. 识别当前网络是否按流量计费：避免在个人热点等计费网络下自动下载全量更新包，浪费流量。`n3. 库存转移移除强制传送：关闭自动传送后，可手动定位仓库中的物品。`n4. 该补丁未做任何代码混淆，包含 AI 生成代码，您可以使用人工或 AI 审阅代码。`n5. 即使该补丁对游戏本身没有任何影响，您也应当知晓：MaaEnd 本身是违反游戏用户使用协议的工具，使用前请自行评估风险。`n`n使用本补丁所引发的 bug 请勿联系 MaaEnd 的开发者，这是第三方补丁导致的 bug，不要干扰 MaaEnd 开发者。`n使用本补丁遇到 bug 时，请尝试删除 MaaEnd 目录，然后解压文件覆盖安装。`n`n当前补丁基于 MaaEnd v3.6 版本开发，已适配根目录与 assets 子目录两种 interface.json 布局，并新增「解除启动游戏置顶限制」「兼容旧版简易制作/批量制作」功能。`n作者邮箱：3039053739@qq.com",
+    "用户须知：`n`n本补丁的开发初衷，是因为 MaaEnd 开发者精力有限，有些功能没有精力优化。本工具用于帮助优化以下问题：`n`n1. 本工具中所指的「管理员」，指的不是《明日方舟：终末地》中所指的管理员，而是 Windows 系统下的管理员。该工具无需管理员权限也能正常运行，但是缓存限制以及关闭进程功能不可用。`n2. 识别当前网络是否按流量计费：可选择在计费网络时限制缓存写入（实验性，默认关闭）。该功能仅重定向 cache 并限制 cache 写入，不能保证阻止流量消耗（MaaEnd 可能先把更新包下载到内存或写入其它位置）。`n3. 库存转移移除强制传送：关闭自动传送后，可手动定位仓库中的物品。`n4. 该补丁未做任何代码混淆，包含 AI 生成代码，您可以使用人工或 AI 审阅代码。`n5. 即使该补丁对游戏本身没有任何影响，您也应当知晓：MaaEnd 本身是违反游戏用户使用协议的工具，使用前请自行评估风险。`n`n使用本补丁所引发的 bug 请勿联系 MaaEnd 的开发者，这是第三方补丁导致的 bug，不要干扰 MaaEnd 开发者。`n使用本补丁遇到 bug 时，请尝试删除 MaaEnd 目录，然后解压文件覆盖安装。`n`n当前补丁基于 MaaEnd v3.6 版本开发，已适配根目录与 assets 子目录两种 interface.json 布局，并新增「解除启动游戏置顶限制」「兼容旧版简易制作/批量制作」功能。`n作者邮箱：3039053739@qq.com",
     '用户须知',
     'OK',
     'Information'
 ) | Out-Null
 
+# 启动时初始化持久日志（>2MB 轮转 gui.old.log）并开始记录。
+Initialize-GuiLogFile
 Update-StatusDisplay
+# 启动时更新 Node.js 运行时标签/动态按钮（只读检查，不会自动下载或安装）。
+Update-NodeRuntimeUi
 Write-Log 'MaaEnd 补丁管理工具已启动。'
+Write-Log "日志文件：$(Get-GuiLogPath)"
 Write-Log "默认目录：$script:DefaultRoot"
 if ($script:StartupRootMessage) { Write-Log $script:StartupRootMessage }
 if ($script:blocked) {
     $blockSourceText = if ($script:blockSource -eq 'auto') { '自动' } else { '手动' }
-    Write-Log "已恢复该目录的下载阻止状态（$blockSourceText 阻止）。"
+    Write-Log "已恢复该目录的缓存限制状态（$blockSourceText 限制）。"
 }
 
-# 自动阻止计费网络下载：默认每 60 秒检查一次，周期可在界面修改
-$script:autoTimer = New-Object System.Windows.Forms.Timer
-$script:autoTimer.Interval = 60000
-$script:autoTimer.Add_Tick({
-    $val = 0
-    if ([int]::TryParse($txtAutoInterval.Text, [ref]$val) -and $val -gt 0) {
-        $newInterval = $val * 1000
-        if ($script:autoTimer.Interval -ne $newInterval) {
-            $script:autoTimer.Interval = $newInterval
-        }
-    }
+# 计费网络检测改为事件驱动：启动首次检测 + NetworkChange/代理注册表事件（700ms 单次去抖）+ 手动“重新检测网络”；无周期轮询。
+$script:networkDebounceTimer = New-Object System.Windows.Forms.Timer
+$script:networkDebounceTimer.Interval = 700
+$script:networkDebounceTimer.Add_Tick({
+    # 一次性去抖：触发后立即停止，不周期运行；仅重检一次。
+    $script:networkDebounceTimer.Stop()
+    $script:autoBlockFailedKey = ''
+    $rootNow = Normalize-RootPath $txtRoot.Text.Trim()
+    if (-not (Test-DirectoryPath $rootNow)) { return }
+    Update-StatusDisplay -PreserveSelections
     Invoke-AutoBlockCheck
 })
-$script:autoTimer.Start()
-Write-Log '自动阻止计费网络下载已启用（默认每 60 秒检查一次）。'
+Initialize-NetworkWatcher
+if ($script:NetworkWatcher) {
+    Write-Log '计费网络检测已启用事件触发（NetworkChange 网络地址/可用性变化 + Internet Settings 代理设置注册表变化，700ms 单次去抖；无周期轮询）。'
+}
 
 # 首次自动检查放到主窗体显示之后，避免窗体尚未显示就先弹出提示框。
 $form.Add_Shown({
     Invoke-AutoBlockCheck
 })
 
-# 关闭窗口时停止定时器
+# 关闭窗口时停止去抖 Timer、反注册事件监听并释放单实例锁
 $form.Add_FormClosing({
-    if ($script:autoTimer) {
-        $script:autoTimer.Stop()
+    if ($script:networkDebounceTimer) {
+        try { $script:networkDebounceTimer.Stop() } catch { }
+    }
+    if ($script:NetworkWatcher) {
+        try { $script:NetworkWatcher.Dispose() } catch { }
+        $script:NetworkWatcher = $null
     }
     if ($script:GuiLockStream) {
         try { $script:GuiLockStream.Dispose() } catch { }

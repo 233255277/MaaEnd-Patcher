@@ -54,6 +54,7 @@ class GuiE2eDriver
     const uint BM_GETCHECK = 0x00F0;
     const uint CB_GETCOUNT = 0x0146;
     const uint CB_GETCURSEL = 0x0147;
+    const uint CB_GETLBTEXT = 0x0148;
     const uint CB_FINDSTRINGEXACT = 0x0158;
     const uint CB_SETCURSEL = 0x014E;
 
@@ -568,10 +569,33 @@ class GuiE2eDriver
             }
             return 0;
         }
+        if (cmd == "combo-items")
+        {
+            // List all item strings of every ComboBox (non-mutating; used to assert
+            // v0.3.0 version 4 items / channel 2 items / source items).
+            foreach (var c in Children(top))
+            {
+                if (Cls(c).IndexOf("COMBOBOX", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                long count = SendMessage(c, CB_GETCOUNT, IntPtr.Zero, IntPtr.Zero).ToInt64();
+                var items = new List<string>();
+                for (int i = 0; i < count; i++)
+                {
+                    var sb = new StringBuilder(1024);
+                    SendMessageGetText(c, CB_GETLBTEXT, (IntPtr)i, sb);
+                    items.Add(sb.ToString());
+                }
+                Console.WriteLine("COMBO_ITEMS|" + Esc(ControlText(c)) + "|" + Esc(string.Join(" / ", items.ToArray())));
+            }
+            return 0;
+        }
         if (cmd == "set-edit")
         {
             if (pos.Count < 3) return 2;
             string current = pos[1], value = pos[2];
+            // PowerShell 5.1 难以为 native 参数传递空字符串，约定 __EMPTY__ 表示空字符串
+            // （用于 CDK 输入框：初始为空 → 输入测试 CDK；或清空）。
+            if (current == "__EMPTY__") current = "";
+            if (value == "__EMPTY__") value = "";
             IntPtr h = FindChild(top, "EDIT", current, true);
             if (h == IntPtr.Zero) { Console.WriteLine("SET_EDIT|fail|edit_not_found|" + current); return 4; }
             string method = "uia";

@@ -21,9 +21,10 @@ if ($guiText -match 'Show-RestoreDialog') { throw 'Dead Show-RestoreDialog is st
 $tooltipMatch = [regex]::Match($guiText, '\$toolTipUpdate\.SetToolTip\(\$txtCdk,\s*''([^'']*)''\)')
 if (-not $tooltipMatch.Success) { throw 'CDK tooltip text not found in GUI script' }
 $cdkTip = $tooltipMatch.Groups[1].Value
-if ($cdkTip -match '不保存') { throw "CDK tooltip still claims the CDK is not saved: $cdkTip" }
-if ($cdkTip -notmatch 'settings\.json' -or $cdkTip -notmatch 'XOR\+Base64' -or $cdkTip -notmatch '不写入日志') { throw "CDK tooltip does not match the actual obfuscated-save behavior: $cdkTip" }
-if ($cdkTip -notmatch '清空' -or $cdkTip -notmatch '不是强加密') { throw "CDK tooltip is missing the clear/security caveat: $cdkTip" }
+foreach ($needle in @('settings.json', 'XOR+Base64', '不是强加密', '不写入日志', '默认不保存', '记住 CDK（混淆保存）', '读取已保存 CDK（需确认）', '清除本工具保存的 CDK')) {
+    if ($cdkTip.IndexOf($needle) -lt 0) { throw "CDK tooltip missing expected v0.3.0 wording: $needle" }
+}
+if ($cdkTip -match '不保存、不写入日志') { throw 'CDK tooltip still uses the outdated "not saved" wording' }
 
 # v0.2.2：启动前必须先结束旧进程再同步；补丁状态摘要需三级分支。
 $startAppFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-MaaEndApp' }, $true)
@@ -90,6 +91,112 @@ if ($patchStatusText.IndexOf("'DEBUG_VERSION'") -lt 0) { throw 'Get-PatchStatus 
 if ($patchStatusText.IndexOf('PSObject.Properties') -lt 0) { throw 'Get-PatchStatus must inspect the current hotkeys shape for missing-hotkeys backups' }
 if ($patchStatusText.IndexOf('currentHotkeysToolShape') -lt 0) { throw 'Get-PatchStatus must gate missing-hotkeys backups on the current tool-only hotkeys shape' }
 
+# v0.3.0：CDK 显式授权、版本“不修改”、频道仅 2 项、事件驱动网络检测、自动失败暂停、持久日志、诚实缓存限制。
+$updateStatusText = $updateFn.Extent.Text
+if ($updateStatusText.IndexOf('Get-CdkForRoot') -ge 0 -or $updateStatusText.IndexOf('ConvertFrom-ObfuscatedSecret') -ge 0) { throw 'Update-StatusDisplay must not auto-read or decrypt CDK' }
+if ($updateStatusText.IndexOf("`$txtCdk.Text = ''") -lt 0) { throw 'Update-StatusDisplay must clear the CDK input when switching directories' }
+
+$checkUpdateFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-CheckUpdate' }, $true)
+if (-not $checkUpdateFn) { throw 'Missing Invoke-CheckUpdate' }
+$checkUpdateText = $checkUpdateFn.Extent.Text
+if ($checkUpdateText.IndexOf('RememberCdk') -lt 0) { throw 'Invoke-CheckUpdate must accept RememberCdk' }
+if ($checkUpdateText.IndexOf('$cdkText -and $RememberCdk') -lt 0) { throw 'Invoke-CheckUpdate must save CDK only when manually entered and remember is checked' }
+if ($checkUpdateText.IndexOf('Clear-StoredCdkForRoot') -ge 0) { throw 'Invoke-CheckUpdate must not auto-clear the stored CDK' }
+if ($checkUpdateText.IndexOf('读取已保存 CDK（需确认）') -lt 0) { throw 'Empty Mirror CDK prompt must point to the explicit read button' }
+if ($checkUpdateText.IndexOf('$isBetaChannel') -lt 0 -or $checkUpdateText.IndexOf("'beta'") -lt 0 -or $checkUpdateText.IndexOf("'stable'") -lt 0) { throw 'Invoke-CheckUpdate must always pass stable/beta' }
+
+foreach ($needle in @(
+    "`$cmbChannel.Items.AddRange(@('正式版', '公测版'))",
+    "`$cmbChannel.SelectedItem = '正式版'",
+    "`$cmbVersionStatus.Items.AddRange(@('正式版', '公测版', '调试版', '不修改（保持原版本）'))",
+    "`$chkRememberCdk.Checked = `$false",
+    "`$chkAutoBlock.Checked = `$false",
+    "'限制缓存写入（实验性）'",
+    "'恢复缓存写入'",
+    "'计费网络时限制缓存写入（实验性，默认关闭）'",
+    "'缓存控制：'",
+    "'打开 MaaEnd 目录'",
+    "'打开日志'",
+    "'重新检测网络'",
+    "'读取已保存 CDK（需确认）'",
+    "'清除本工具保存的 CDK'",
+    "'记住 CDK（混淆保存）'",
+    "不能保证阻止流量消耗",
+    "已暂停自动重试，请手动处理冲突目录后点「重新检测网络」或手动限制",
+    "'版本状态：不修改（保持原版本），跳过版本切换与版本校验。'",
+    "日志文件：`$(Get-GuiLogPath)"
+)) {
+    if ($guiText.IndexOf($needle) -lt 0) { throw "GUI script is missing expected v0.3.0 text: $needle" }
+}
+foreach ($oldNeedle in @('禁止下载更新包', '恢复允许下载更新包', '自动阻止计费网络下载', '下载控制：', '自动阻止计费网络', 'autoTimer', 'txtAutoInterval', 'lblAutoInterval', '检测周期', '将在下次检测时重试', '@(''自动'', ''正式版'', ''公测版'')')) {
+    if ($guiText.IndexOf($oldNeedle) -ge 0) { throw "GUI script still contains removed v0.2.x text: $oldNeedle" }
+}
+if ($guiText.IndexOf('60000') -ge 0) { throw 'GUI script still contains the 60-second periodic timer interval' }
+if ($guiText.IndexOf('$chkAutoBlock.Checked = $true') -ge 0) { throw 'Auto cache-limit checkbox must default to unchecked' }
+
+$syncText2 = $syncFn.Extent.Text
+if ($syncText2.IndexOf('不修改（保持原版本）') -lt 0 -or $syncText2.IndexOf('$keepVersion') -lt 0) { throw 'Sync-PatchState must support the keep-version option' }
+$keepBranchIndex = $syncText2.IndexOf('if (-not $keepVersion)')
+$versionArgIndex = $syncText2.IndexOf('--version-status=')
+$versionVerifyIndex = $syncText2.IndexOf('$expectedVersionLabel')
+if ($keepBranchIndex -lt 0 -or $versionArgIndex -lt 0 -or $keepBranchIndex -ge $versionArgIndex) { throw 'Sync-PatchState must guard --version-status behind the keep-version check' }
+if ($versionVerifyIndex -lt 0 -or $keepBranchIndex -ge $versionVerifyIndex) { throw 'Sync-PatchState must skip version verification when keeping the version' }
+
+$confirmFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-CacheLimitConfirmText' }, $true)
+if (-not $confirmFn) { throw 'Missing Get-CacheLimitConfirmText' }
+$confirmText = $confirmFn.Extent.Text
+foreach ($needle in @('不能保证阻止流量消耗', '合并冲突会中止', '需要管理员权限')) { if ($confirmText.IndexOf($needle) -lt 0) { throw "Cache-limit confirmation is missing honest wording: $needle" } }
+$failureFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-CacheFailureText' }, $true)
+if (-not $failureFn) { throw 'Missing Get-CacheFailureText' }
+$autoBlockFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-AutoBlockCheck' }, $true)
+if (-not $autoBlockFn) { throw 'Missing Invoke-AutoBlockCheck' }
+$autoBlockText = $autoBlockFn.Extent.Text
+if ($autoBlockText.IndexOf('autoBlockFailedKey') -lt 0) { throw 'Invoke-AutoBlockCheck must pause repeated auto attempts with a failure key' }
+if ($autoBlockText.IndexOf('已暂停自动重试，请手动处理冲突目录后点「重新检测网络」或手动限制') -lt 0) { throw 'Auto cache-limit failure must explain the pause and manual recovery' }
+if ($autoBlockText.IndexOf('Get-CacheFailureText') -lt 0) { throw 'Auto cache-limit failure must log plain text errors' }
+if ($autoBlockText.IndexOf('Write-Log $result.Output') -ge 0) { throw 'Auto cache-limit failure must not dump raw stderr output' }
+$cacheScriptFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-CacheBlockScript' }, $true)
+if (-not $cacheScriptFn -or $cacheScriptFn.Extent.Text.IndexOf('ErrorRecord') -lt 0 -or $cacheScriptFn.Extent.Text.IndexOf('Exception.Message') -lt 0) { throw 'Invoke-CacheBlockScript must convert stderr ErrorRecord to plain text' }
+if ($guiText.IndexOf('autoBlockConfirmGuard') -lt 0) { throw 'Auto cache-limit checkbox confirmation must guard against recursive CheckedChanged' }
+if ($guiText.IndexOf('Get-CacheLimitConfirmText -Auto') -lt 0) { throw 'Auto cache-limit checkbox must show the same honest confirmation' }
+if ($guiText -match 'Write-Log[^\r\n]*(\$cdkText|\$cdkInfo\.Cdk|\$Cdk\b)') { throw 'A Write-Log call appears to log the CDK value' }
+if ($guiText.IndexOf('Get-GuiLogPath') -lt 0 -or $guiText.IndexOf('Initialize-GuiLogFile') -lt 0) { throw 'Persistent log helpers missing' }
+if ($guiText.IndexOf("`$script:networkDebounceTimer.Interval = 700") -lt 0) { throw 'Network debounce timer must be a one-shot 700ms timer' }
+if ($guiText.IndexOf('NetworkAddressChanged') -lt 0 -or $guiText.IndexOf('NetworkAvailabilityChanged') -lt 0 -or $guiText.IndexOf('RegNotifyChangeKeyValue') -lt 0) { throw 'Event-driven watcher must listen to NetworkChange and registry changes' }
+if ($guiText.IndexOf('Internet Settings') -lt 0 -or $guiText.IndexOf('SynchronizationContext') -lt 0) { throw 'Watcher must watch Internet Settings and marshal via SynchronizationContext' }
+$closingMatch = [regex]::Match($guiText, '(?s)\$form\.Add_FormClosing\(\{(.*?)\n\}\)')
+if (-not $closingMatch.Success -or $closingMatch.Groups[1].Value.IndexOf('NetworkWatcher.Dispose') -lt 0 -or $closingMatch.Groups[1].Value.IndexOf('networkDebounceTimer.Stop') -lt 0) { throw 'FormClosing must stop the debounce timer and dispose the network watcher' }
+$watcherMatch = [regex]::Match($guiText, "(?s)\`$script:NetworkWatcherSource = @'\r?\n(.*?)\r?\n'@")
+if (-not $watcherMatch.Success) { throw 'Embedded C# network watcher source not found' }
+$watcherSource = $watcherMatch.Groups[1].Value
+foreach ($needle in @('NetworkAddressChanged', 'NetworkAvailabilityChanged', 'RegNotifyChangeKeyValue', 'Internet Settings', 'SynchronizationContext', 'Dispose')) { if ($watcherSource.IndexOf($needle) -lt 0) { throw "Network watcher source missing: $needle" } }
+if ($guiText.IndexOf('$form.Add_Shown({') -lt 0 -or $guiText.IndexOf('Invoke-AutoBlockCheck') -lt 0) { throw 'First network check on startup missing' }
+
+# v0.3.0 追加：Node.js 运行时状态标签/动态按钮/确认框/安装脚本调用（不自动下载；只用静态与临时夹具验证，不运行真实 GUI）。
+$nodeInfoFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-NodeRuntimeInfo' }, $true)
+if (-not $nodeInfoFn) { throw 'Missing Get-NodeRuntimeInfo' }
+$nodeInfoText = $nodeInfoFn.Extent.Text
+foreach ($needle in @('Node.js 运行时：完整包内置', 'Node.js 运行时：未安装（精简包）', '全局安装 Node.js（使用内置版本）', '一键安装 Node.js 依赖（官方下载）', 'nodejs.org', 'SHA-256', '30-40MB', '当前用户全局目录', 'PATH', '不需要管理员权限', 'runtime\node.exe')) {
+    if ($nodeInfoText.IndexOf($needle) -lt 0) { throw "Get-NodeRuntimeInfo missing expected wording: $needle" }
+}
+$nodeHandlerMatch = [regex]::Match($guiText, '(?s)\$btnNodeInstall\.Add_Click\(\{(.*?)\n\}\)')
+if (-not $nodeHandlerMatch.Success) { throw 'Node install button handler not found' }
+$nodeHandlerText = $nodeHandlerMatch.Groups[1].Value
+foreach ($needle in @('Get-NodeRuntimeInfo', 'YesNo', 'MaaEndInstallNode.ps1', '-ToolRoot $script:DefaultRoot -Mode Auto', 'ErrorRecord', 'Exception.Message', 'Get-PlainProcessOutput', 'Update-NodeRuntimeUi')) {
+    if ($nodeHandlerText.IndexOf($needle) -lt 0) { throw "Node install handler missing expected behavior: $needle" }
+}
+if ($guiText -notmatch 'Initialize-GuiLogFile\s*\r?\nUpdate-StatusDisplay\s*\r?\n(?:#.*\r?\n)?Update-NodeRuntimeUi') { throw 'Startup must call Update-NodeRuntimeUi' }
+$refreshMatch = [regex]::Match($guiText, '(?s)\$btnRefresh\.Add_Click\(\{(.*?)\n\}\)')
+if (-not $refreshMatch.Success -or $refreshMatch.Groups[1].Value.IndexOf('Update-NodeRuntimeUi') -lt 0) { throw 'Refresh must update the Node runtime label' }
+$patcherFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Patcher' }, $true)
+if (-not $patcherFn) { throw 'Missing Invoke-Patcher' }
+foreach ($needle in @('一键安装 Node.js 依赖（官方下载）', '不会自动下载')) {
+    if ($patcherFn.Extent.Text.IndexOf($needle) -lt 0) { throw "Invoke-Patcher no-Node error must guide to install button: $needle" }
+    if ($checkUpdateText.IndexOf($needle) -lt 0) { throw "Invoke-CheckUpdate no-Node error must guide to install button: $needle" }
+}
+if ($guiText.IndexOf('找不到内置 Node.js') -ge 0) { throw 'Old no-Node message text is still present' }
+if (([regex]::Matches($guiText, 'Update-NodeRuntimeUi')).Count -lt 4) { throw 'Update-NodeRuntimeUi must be called at startup, refresh and after install' }
+
 $names = @(
     'Normalize-RootPath', 'Get-PatcherSettingsPath', 'Read-PatcherSettings', 'Write-PatcherSettings',
     'Get-SavedRootInfo', 'Save-RootPath', 'Test-DirectoryPath', 'Test-FilePath', 'Find-InterfacePath',
@@ -99,7 +206,9 @@ $names = @(
     'Set-CacheBlockState', 'Clear-CacheBlockState', 'Sync-BlockStateForRoot', 'Get-AutoBlockDecision',
     'ConvertTo-NormalizedImportPath', 'Test-ImportContains', 'Get-PatchStatus', 'Get-PatchSummaryDisplay',
     'Get-ConnectDelayFieldInfo', 'Test-ConnectDelayChangedFromBackup', 'Test-HasAppliedPatch',
-    'Get-ProcessPathOrEmpty', 'Get-MaaEndProcessCandidates', 'Get-NormalizedRootPrefix', 'Test-PathUnderRoot'
+    'Get-ProcessPathOrEmpty', 'Get-MaaEndProcessCandidates', 'Get-NormalizedRootPrefix', 'Test-PathUnderRoot',
+    'Get-GuiLogPath', 'Initialize-GuiLogFile', 'Get-CacheFailureText', 'Get-CacheLimitConfirmText',
+    'Get-PlainProcessOutput', 'Get-NodeRuntimeInfo', 'Update-NodeRuntimeUi'
 )
 foreach ($name in $names) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -796,12 +905,147 @@ try {
     if ((Get-PatchSummaryDisplay -Status $s).Text -ne '补丁状态：已应用（部分功能）') { throw 'R-03 DEBUG_VERSION: summary should be 已应用（部分功能）' }
     if (-not (Test-HasAppliedPatch -Status $s)) { throw 'R-03 DEBUG_VERSION: hasApplied should be true' }
 
+    # ===== v0.3.0：纯函数、事件 watcher、持久日志行为测试 =====
+    # (1) Get-CacheFailureText：stderr 纯文本清理（去掉 powershell.exe 前缀与调用栈）。
+    $dirty = [pscustomobject]@{
+        ExitCode = 1
+        Output = "powershell.exe : 错误: 合并冲突：webview_data/EBWebView`n所在位置 行:1 字符: 1`n+ & `$script ...`n    + CategoryInfo          : NotSpecified: (:) [], RemoteException`n    + FullyQualifiedErrorId : NativeCommandError"
+    }
+    $clean = Get-CacheFailureText -Result $dirty
+    if ($clean -notmatch '错误: 合并冲突：webview_data/EBWebView') { throw "Get-CacheFailureText lost the real error: $clean" }
+    foreach ($bad in @('powershell.exe', '所在位置', 'CategoryInfo', 'FullyQualifiedErrorId', 'NativeCommandError', '+ &')) {
+        if ($clean.IndexOf($bad) -ge 0) { throw "Get-CacheFailureText did not strip stack noise [$bad]: $clean" }
+    }
+    if ($clean -match '[\r\n]') { throw 'Get-CacheFailureText must return single-line plain text' }
+    $cleanEmpty = Get-CacheFailureText -Result ([pscustomobject]@{ ExitCode = 7; Output = '' })
+    if ($cleanEmpty -notmatch '退出码 7') { throw "Get-CacheFailureText fallback wrong: $cleanEmpty" }
+
+    # (2) 诚实缓存限制确认文案：手动/自动都包含“不能保证阻止流量消耗”、管理员与合并冲突说明。
+    foreach ($confirmMode in @(@{ Auto = $false; Must = '限制缓存写入（实验性）' }, @{ Auto = $true; Must = '计费网络时限制缓存写入' })) {
+        $confirm = if ($confirmMode.Auto) { Get-CacheLimitConfirmText -Auto } else { Get-CacheLimitConfirmText }
+        foreach ($needle in @('不能保证阻止流量消耗', '合并冲突会中止', '需要管理员权限')) {
+            if ($confirm.IndexOf($needle) -lt 0) { throw "Cache-limit confirmation missing [$needle]: $confirm" }
+        }
+        if ($confirm.IndexOf($confirmMode.Must) -lt 0) { throw "Cache-limit confirmation missing [$($confirmMode.Must)]" }
+    }
+
+    # (3) 事件 watcher：编译 GUI dat 内嵌 C#，用临时注册表键验证能收到变化通知（不触碰真实 Internet Settings）。
+    if (-not ('MaaEndNetworkWatcher' -as [type])) { Add-Type -TypeDefinition $watcherSource }
+    $watchSubKey = 'Software\MaaEndGuiSettingsTestWatcher-' + [guid]::NewGuid().ToString('N')
+    $watchRegPath = 'HKCU:\' + $watchSubKey
+    New-Item -Path $watchRegPath -Force | Out-Null
+    try {
+        New-ItemProperty -Path $watchRegPath -Name 'ProxyEnable' -Value 0 -PropertyType DWord -Force | Out-Null
+        $watcher = New-Object MaaEndNetworkWatcher -ArgumentList @($null, [Action]{ }, $watchSubKey)
+        $watcher.Start()
+        Start-Sleep -Milliseconds 350
+        $watcherNotified = $false
+        for ($i = 0; $i -lt 15 -and -not $watcherNotified; $i++) {
+            Set-ItemProperty -Path $watchRegPath -Name 'ProxyEnable' -Value ($i % 2)
+            Start-Sleep -Milliseconds 120
+            if ($watcher.ChangeCount -gt 0) { $watcherNotified = $true }
+        }
+        if (-not $watcherNotified) { throw 'MaaEndNetworkWatcher did not receive the temporary registry change notification' }
+        $watcher.Dispose()
+        $countAfterDispose = $watcher.ChangeCount
+        Set-ItemProperty -Path $watchRegPath -Name 'ProxyEnable' -Value 1
+        Start-Sleep -Milliseconds 300
+        if ($watcher.ChangeCount -ne $countAfterDispose) { throw 'MaaEndNetworkWatcher still reported changes after Dispose' }
+    } finally {
+        Remove-Item -Path $watchRegPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # (4) 持久日志：提取真实 Write-Log（重命名为测试副本，保留原 stub 供 cache-block 告警断言）验证写入/日期/无 CDK/轮转。
+    Add-Type -AssemblyName System.Windows.Forms
+    $writeLogAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-Log' }, $true)
+    if (-not $writeLogAst) { throw 'Missing Write-Log' }
+    $writeLogBody = $writeLogAst.Extent.Text
+    Invoke-Expression ($writeLogBody -replace '^function Write-Log', 'function Write-Log-PersistTest')
+    $logTextControl = New-Object System.Windows.Forms.TextBox
+    $logTextControl.Multiline = $true
+    $txtLog = $logTextControl
+    $logPath = Get-GuiLogPath
+    $expectedLogPath = Join-Path (Join-Path $env:LOCALAPPDATA 'MaaEndPatcher') 'logs\gui.log'
+    if (-not [string]::Equals([IO.Path]::GetFullPath($logPath), [IO.Path]::GetFullPath($expectedLogPath), [StringComparison]::OrdinalIgnoreCase)) { throw "Get-GuiLogPath returned unexpected path: $logPath" }
+    $logDir = Split-Path -Parent $logPath
+    if (Test-Path -LiteralPath $logPath) { Remove-Item -LiteralPath $logPath -Force }
+    Write-Log-PersistTest '持久日志测试消息'
+    if (-not (Test-Path -LiteralPath $logPath)) { throw 'Write-Log did not create the persistent gui.log file' }
+    $logRaw = [IO.File]::ReadAllText($logPath, [Text.Encoding]::UTF8)
+    if ($logRaw -notmatch '^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] 持久日志测试消息\r?\n?$') { throw "Persistent log format unexpected: $logRaw" }
+    if ($logTextControl.Text.IndexOf('持久日志测试消息') -lt 0) { throw 'UI log text box did not receive the Write-Log message' }
+    if ($logRaw -match 'TEST-CDK-123') { throw 'Persistent log leaked the plaintext CDK' }
+    # 轮转：>2MB 的 gui.log 启动时移到 gui.old.log，新日志重新开始写。
+    [IO.File]::WriteAllText($logPath, ('x' * 2200000), (New-Object System.Text.UTF8Encoding($false)))
+    $oldLogPath = Join-Path $logDir 'gui.old.log'
+    if (Test-Path -LiteralPath $oldLogPath) { Remove-Item -LiteralPath $oldLogPath -Force }
+    Initialize-GuiLogFile
+    if (-not (Test-Path -LiteralPath $oldLogPath)) { throw 'Initialize-GuiLogFile did not rotate a >2MB log to gui.old.log' }
+    if ((Get-Item -LiteralPath $oldLogPath).Length -lt 2000000) { throw 'Rotated gui.old.log lost content' }
+    if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 0)) { throw 'gui.log should restart empty after rotation' }
+    Write-Log-PersistTest '轮转后的新日志消息'
+    $logRaw2 = [IO.File]::ReadAllText($logPath, [Text.Encoding]::UTF8)
+    if ($logRaw2.IndexOf('轮转后的新日志消息') -lt 0) { throw 'Write-Log did not append to the fresh log after rotation' }
+    if ($logRaw2.IndexOf('持久日志测试消息') -ge 0) { throw 'Old log content leaked into the fresh log after rotation' }
+
+    # (5) Node.js 运行时状态：精简包 / 完整包（真实 node.exe、伪 node.exe）+ Update-NodeRuntimeUi 标签/按钮切换。
+    $slimTool = Join-Path $tmp 'SlimTool'
+    New-Item -ItemType Directory -Path $slimTool -Force | Out-Null
+    $slimInfo = Get-NodeRuntimeInfo -ToolRoot $slimTool
+    if ($slimInfo.Present) { throw 'Slim tool without runtime\node.exe should report Present=false' }
+    if ($slimInfo.Label -ne 'Node.js 运行时：未安装（精简包）') { throw "Slim Node label wrong: $($slimInfo.Label)" }
+    if ($slimInfo.ButtonText -ne '一键安装 Node.js 依赖（官方下载）') { throw "Slim Node button text wrong: $($slimInfo.ButtonText)" }
+    foreach ($needle in @('nodejs.org', 'SHA-256', '30-40MB', '当前用户全局目录', 'runtime', 'PATH', '不需要管理员权限')) {
+        if ($slimInfo.ConfirmText.IndexOf($needle) -lt 0) { throw "Slim Node confirmation missing [$needle]: $($slimInfo.ConfirmText)" }
+    }
+    $realNodeInfo = Get-NodeRuntimeInfo -ToolRoot $projectRoot
+    if (-not $realNodeInfo.Present) { throw 'Full tool with runtime\node.exe should report Present=true' }
+    if ($realNodeInfo.Version -notmatch '^v\d+\.\d+\.\d+') { throw "Full Node version unexpected: $($realNodeInfo.Version)" }
+    if ($realNodeInfo.Label -ne "Node.js 运行时：完整包内置 $($realNodeInfo.Version)") { throw "Full Node label wrong: $($realNodeInfo.Label)" }
+    if ($realNodeInfo.ButtonText -ne '全局安装 Node.js（使用内置版本）') { throw "Full Node button text wrong: $($realNodeInfo.ButtonText)" }
+    foreach ($needle in @('当前用户全局目录', '%LOCALAPPDATA%\Programs\nodejs', 'PATH', '不需要管理员权限')) {
+        if ($realNodeInfo.ConfirmText.IndexOf($needle) -lt 0) { throw "Full Node confirmation missing [$needle]: $($realNodeInfo.ConfirmText)" }
+    }
+    # 伪完整包（复制系统 exe 为 runtime\node.exe）验证标签切换；不运行/下载任何 Node 安装逻辑。
+    $fakeTool = Join-Path $tmp 'FakeFullTool'
+    New-Item -ItemType Directory -Path (Join-Path $fakeTool 'runtime') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\where.exe') -Destination (Join-Path $fakeTool 'runtime\node.exe') -Force
+    $fakeInfo = Get-NodeRuntimeInfo -ToolRoot $fakeTool
+    if (-not $fakeInfo.Present -or $fakeInfo.Label -notlike 'Node.js 运行时：完整包内置 v*') { throw "Fake full tool label wrong: $($fakeInfo.Label)" }
+    if ($fakeInfo.ButtonText -ne '全局安装 Node.js（使用内置版本）') { throw 'Fake full tool button text wrong' }
+    $script:lblNodeRuntime = [pscustomobject]@{ Text = '' }
+    $script:btnNodeInstall = [pscustomobject]@{ Text = '' }
+    $script:toolTipNode = $null
+    $savedDefaultRoot = $script:DefaultRoot
+    try {
+        $script:DefaultRoot = $fakeTool
+        Update-NodeRuntimeUi
+        if ($script:lblNodeRuntime.Text -notlike 'Node.js 运行时：完整包内置 v*') { throw "Update-NodeRuntimeUi full label not set: $($script:lblNodeRuntime.Text)" }
+        if ($script:btnNodeInstall.Text -ne '全局安装 Node.js（使用内置版本）') { throw 'Update-NodeRuntimeUi full button not set' }
+        $script:DefaultRoot = $slimTool
+        Update-NodeRuntimeUi
+        if ($script:lblNodeRuntime.Text -ne 'Node.js 运行时：未安装（精简包）') { throw "Update-NodeRuntimeUi slim label not set: $($script:lblNodeRuntime.Text)" }
+        if ($script:btnNodeInstall.Text -ne '一键安装 Node.js 依赖（官方下载）') { throw 'Update-NodeRuntimeUi slim button not set' }
+    } finally {
+        $script:DefaultRoot = $savedDefaultRoot
+        $script:lblNodeRuntime = $null
+        $script:btnNodeInstall = $null
+        $script:toolTipNode = $null
+    }
+    # Get-PlainProcessOutput（Node 安装错误同样纯文本化）
+    $installDirty = [pscustomobject]@{ ExitCode = 1; Output = "powershell.exe : 错误: Node.js 官方包 SHA-256 校验失败`n所在位置 行:1 字符: 1`n+ ...`n    + CategoryInfo          : NotSpecified: (:) [], RemoteException" }
+    $installClean = Get-PlainProcessOutput -Result $installDirty
+    if ($installClean -notmatch 'SHA-256 校验失败') { throw "Get-PlainProcessOutput lost the real error: $installClean" }
+    foreach ($bad in @('powershell.exe', '所在位置', 'CategoryInfo')) { if ($installClean.IndexOf($bad) -ge 0) { throw "Get-PlainProcessOutput leaked stack noise [$bad]: $installClean" } }
+
     Write-Output '[OK] GUI settings: lastRoot round-trip and official-compatible CDK storage'
     Write-Output '[OK] GUI settings: per-root cache-block persistence (auto/manual, restart, multi-root, save failures)'
     Write-Output '[OK] GUI settings: assets/config status, actual cfg basename hotkey backup, CDK tooltip/dead-code checks'
     Write-Output '[OK] GUI settings: three-level patch summary (Patched / PartialApplied / not applied) and Start-MaaEndApp stop-before-sync'
     Write-Output '[OK] GUI settings: N-01 mixed config priority, N-02 ConnectDelayApplied/one-click, N-05 dead branch, unreadable-path process guard'
     Write-Output '[OK] GUI settings: R-02 missing-hotkeys backup boundary, R-03 official preview auto-update label'
+    Write-Output '[OK] GUI settings: v0.3.0 CDK explicit authorization, keep-version, stable/beta channels, honest cache limit, event-driven network, persistent logs'
+    Write-Output '[OK] GUI settings: v0.3.0 Node.js runtime status + dynamic install button (bundled/slim), plain-text install errors'
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }
     if ($null -eq $originalAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $originalAppData }

@@ -9,7 +9,7 @@
     操作真实控件（文本框 ValuePattern、复选框 TogglePattern、下拉框 SelectionItemPattern），
     点击“应用补丁”与“一键还原”，校验界面状态标签、真实文件与生成物，最后关闭并重启验证
      remembered lastRoot 与干净状态，同时验证同一 LOCALAPPDATA 的单实例提示。
-    一次运行依次执行 5 个真实 GUI 场景：
+    一次运行依次执行 7 个真实 GUI 场景：
       1) 主场景（release 根布局）：全量功能（版本调试版/快捷键/滑索/库存转移/任务链启动/等待 10）、
          应用→断言→一键还原→断言→关闭→重启记住目录且干净→单实例提示→再次关闭；
       2) 扩展场景 A / assets-config（F-02 回归 + N-01 混合配置）：assets/interface.json +
@@ -30,6 +30,21 @@
          无版本 meta/生成物；一键还原可触发确认并成功（hasApplied 由 ConnectDelayApplied 触发）；
          还原后 config=12、摘要“尚未应用”。另在应用前验证：仅 MXU 原有 delay=12 且无备份时点一键还原
          不弹确认框、走“没有发现需要还原…”信息提示且不改文件。
+      6) 扩展场景 E / version-keep（v0.3.0 版本下拉第 4 项“不修改（保持原版本）”）：UIA 选“不修改（保持原版本）”
+         + 仅勾传送；应用日志无 --version-status、含“版本状态：不修改（保持原版本），跳过版本切换与版本校验。”，
+         interface.version 始终 beta.3（interface 整份未改）、无版本 meta、无 interface 备份、传送生效且摘要“已是最新”；
+         还原后全部恢复、日志无“已恢复初始版本状态”。
+      7) 扩展场景 F / v030-ui-cdk-log：v0.3.0 新 UI 只读断言（版本下拉 4 项/频道 2 项默认正式版/来源 4 项；
+         “打开 MaaEnd 目录”“打开日志”“限制缓存写入（实验性）”“恢复缓存写入”“重新检测网络”等按钮；
+         自动缓存限制默认 Off、记住 CDK 默认 Off；Node 完整包标签与安装按钮文案存在但绝不点击）；
+         CDK 显式授权（临时 LOCALAPPDATA settings 预置测试值 TEST-CDK-E2E；启动不自动读取/不回填、日志无明文；
+         读取按钮先“否”不填、再“是”才填入；清除按钮先“否”不清、再“是”移除 settings CDK 键并清空输入、MXU 配置字节不变；
+         清除后再读取提示未找到；不勾记住时输入不保存、刷新不清空、重启后为空）；
+         持久日志 logs\gui.log（存在、[yyyy-MM-dd HH:mm:ss]、含启动/操作日志、不含 CDK 明文/无 PowerShell 调用栈）；
+         事件驱动网络（启动日志“计费网络检测已启用事件触发…无周期轮询”、无“每 60 秒”/旧“自动阻止…已启用”日志）。
+    安全边界：用户真实 MaaEnd/MXU 可能在运行——本测试只读快照 fixture 外部的 MaaEnd*/MXU* PID 集合并断言全测试前后
+    完全不变；绝不结束/重启外部进程；清理只按 fixture 路径+PID 精准清理并只断言 fixture 内无残留。绝不点击
+    Node.js 安装按钮（避免写真实用户 PATH）或缓存限制/恢复按钮（避免改真实 ACL）；CDK 仅用测试值。
     不读取、不启动、不修改真实 MaaEnd 安装目录；只清理本脚本启动的 GUI 进程、fixture dummy 与自己的临时目录。
     本文件必须保持 UTF-8 BOM（Windows PowerShell 5.1 读取中文字面量所需）。
 
@@ -56,11 +71,14 @@
     环境前提：
       * Windows PowerShell 5.1（脚本自身保持 UTF-8 BOM），交互式桌面会话（WinForms 窗口需可见，UIA 才能操作）；
       * 当前网络为非“按流量计费”连接。本脚本在 2026-12-19 的测试环境为“按流量计费的连接：否”；
-        若系统处于计费网络，GUI 启动时的“自动阻止计费网络下载”会改写临时 fixture 的 cache，
-        本脚本未针对该场景做断言（会如实失败而不是伪造通过）；
+        若系统处于计费网络且旧式自动阻止开启会改写临时 fixture 的 cache；v0.3.0 自动缓存限制默认关闭，
+        本脚本仍不对计费网络场景做断言（会如实失败而不是伪造通过）；
       * 管理员权限可选：非管理员会自动读取并确认“权限提示”。
       * 场景 4 会短暂显示 fixture dummy 的窗口（notepad 不可用时为 mstsc “远程桌面连接”或 cmd 控制台），
         并在断言后立即结束该 dummy；若本机 notepad.exe 复制的 MaaEnd.exe 能稳定驻留则优先使用 notepad。
+      * 用户真实 MaaEnd/MXU 可能在运行：脚本只读快照 fixture 外部的 MaaEnd*/MXU* PID 集合并断言全测试前后
+        完全不变；不结束/不重启外部进程；只按 fixture 路径+PID 清理自己的 dummy；不点 Node.js 安装按钮
+        （避免写真实用户 PATH）与缓存限制按钮（避免改真实 ACL）；CDK 仅用测试值 TEST-CDK-E2E。
     隔离说明：
       * 只使用 %TEMP%\maaend-gui-e2e-* 下的临时 fixture、临时 LOCALAPPDATA、临时 GUI 副本，
         不读取、不启动、不修改真实 MaaEnd 安装目录；结束时清理自己启动的 GUI 进程与自己的临时目录；
@@ -74,8 +92,8 @@
     摘要规则（v0.2.2 GUI 起）：
       * Patched = AutoUpdate≠未知 且 AutoTeleport 已恢复 且 NodesReady 已就绪 → “补丁状态：已是最新”；
       * 否则 PartialApplied（AutoUpdate 已禁用 / AutoTeleport 已恢复 / NodesReady 已就绪 /
-        LocalHotkey 仅前台（已应用）/ LaunchTasks 已启用 / LegacyCrafting 已启用 / ZiplineAlways 已解锁，
-        不计默认 ConnectDelayConfigured）→ “补丁状态：已应用（部分功能）”；
+        LocalHotkey 仅前台（已应用）/ LaunchTasks 已启用 / LegacyCrafting 已启用 / ZiplineAlways 已解锁 /
+        ConnectDelayApplied 仅连接等待被工具改过）→ “补丁状态：已应用（部分功能）”；
       * 否则 “补丁状态：尚未应用”。主场景全量应用后为“已是最新”；assets 场景应用后（LocalHotkey 已应用）
         与仅 launch-order 场景应用后均为“已应用（部分功能）”。
 #>
@@ -276,6 +294,18 @@ function ConvertTo-CanonicalJson {
     return (ConvertTo-Json -InputObject $Value -Compress)
 }
 
+# 与 GUI ConvertTo-ObfuscatedSecret 相同的 XOR+Base64 混淆（非强加密），仅用于给临时 LOCALAPPDATA
+# 预置测试用 saved CDK（纯测试值 TEST-CDK-E2E，绝非真实 CDK），以验证“启动不自动读取、需点击读取按钮+确认”。
+function ConvertTo-TestObfuscatedSecret {
+    param([string]$PlainText, [string]$KeyMaterial)
+    if ([string]::IsNullOrEmpty($PlainText)) { return '' }
+    $key = [Text.Encoding]::UTF8.GetBytes($KeyMaterial)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($PlainText)
+    $out = New-Object byte[] $bytes.Length
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $out[$i] = [byte]($bytes[$i] -bxor $key[$i % $key.Length]) }
+    return [Convert]::ToBase64String($out)
+}
+
 # ---------------------------------------------------------------------------
 # 驱动调用 / 窗口读取
 # ---------------------------------------------------------------------------
@@ -418,6 +448,9 @@ function Assert-CleanUiState {
         Assert-True ($StateText.Contains($needle)) ("{0}：复选框 [{1}] = {2}" -f $Phase, $pair[0], $pair[1])
     }
     Assert-True ($StateText.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) ("{0}：版本下拉框当前值/选中项 = 公测版" -f $Phase)
+    Assert-True ($StateText.Contains('STATE|ComboBox|正式版|正式版|enabled=True')) ('{0}：更新频道默认 = 正式版（v0.3.0 已无“自动”频道）' -f $Phase)
+    Assert-True ($StateText.Contains('STATE|CheckBox|计费网络时限制缓存写入（实验性，默认关闭）|Off|')) ("{0}：自动缓存限制复选框默认 Off" -f $Phase)
+    Assert-True ($StateText.Contains('STATE|CheckBox|记住 CDK（混淆保存）|Off|')) ('{0}：“记住 CDK（混淆保存）”默认 Off' -f $Phase)
     Assert-True ($StateText.Contains('STATE|Edit|12|enabled=True')) ("{0}：连接等待输入框 = 12" -f $Phase)
     Assert-True ($StateText.Contains('STATE|Button|应用补丁||enabled=True') -and $StateText.Contains('STATE|Button|一键还原||enabled=True')) ("{0}：应用/还原按钮均可用（非忙碌态）" -f $Phase)
 }
@@ -1328,6 +1361,16 @@ function Get-FixtureMaaEndProcesses {
     })
 }
 
+# 只读快照 fixture 外部（不在本次临时根下）的同名 MaaEnd*/MXU* 进程 PID。
+# 用户真实 MaaEnd/MXU 可能在运行：本测试绝不结束/重启它们，只断言测试前后该集合完全不变。
+function Get-ExternalMaaEndProcesses {
+    $tempPrefix = $script:TempBase.TrimEnd('\') + '\'
+    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -like 'MaaEnd*' -or $_.Name -like 'MXU*') -and
+        (-not $_.ExecutablePath -or -not $_.ExecutablePath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+    } | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
+}
+
 function Stop-FixtureDummyProcesses {
     param([string]$Root)
     if ([string]::IsNullOrWhiteSpace($Root)) { return }
@@ -1396,11 +1439,9 @@ function Invoke-StartStopScenario {
         $zipPath = Join-Path $root 'tasks\setting\Zipline.json'
         $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
         $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
-        $tempPrefix = $script:TempBase.TrimEnd('\') + '\'
-        # 记录 fixture 之外已有的同名进程（若有），用于证明本次操作不触碰真实安装的 MaaEnd/MXU。
-        $foreignBefore = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-            ($_.Name -like 'MaaEnd*' -or $_.Name -like 'MXU*') -and (-not $_.ExecutablePath -or -not $_.ExecutablePath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase))
-        } | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
+        # 记录 fixture 之外已有的同名进程（用户真实 MaaEnd/MXU 可能正在运行），用于证明本次操作不触碰真实安装。
+        $foreignBefore = @(Get-ExternalMaaEndProcesses)
+        Write-Info ("启动场景开始前 fixture 外部同名 MaaEnd/MXU PID 快照：{0}" -f (($foreignBefore | ForEach-Object { [string]$_ }) -join ', '))
 
         # 1) 先启动旧 dummy：fixture 根目录下的真实可执行 MaaEnd.exe
         $oldDummy = Start-FixtureDummyMaaEnd -Root $root
@@ -1521,12 +1562,9 @@ function Invoke-StartStopScenario {
         }
         Assert-True ($leftDummyWindows.Count -eq 0) '启动场景：新 dummy 的窗口已随进程结束而关闭'
 
-        # 确认未触碰 fixture 外的同名 MaaEnd/MXU 进程（真实安装不受影响）
-        $foreignAfter = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-            ($_.Name -like 'MaaEnd*' -or $_.Name -like 'MXU*') -and (-not $_.ExecutablePath -or -not $_.ExecutablePath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase))
-        } | ForEach-Object { [int]$_.ProcessId } | Sort-Object)
-        $foreignMissing = @($foreignBefore | Where-Object { $foreignAfter -notcontains $_ })
-        Assert-True ($foreignMissing.Count -eq 0) '启动场景：未结束任何 fixture 外部的同名 MaaEnd/MXU 进程（真实安装不受影响）'
+        # 确认未触碰 fixture 外的同名 MaaEnd/MXU 进程：场景前后 PID 集合完全一致（真实安装/真实运行进程不受影响）
+        $foreignAfter = @(Get-ExternalMaaEndProcesses)
+        Assert-SequenceEqual -Actual $foreignAfter -Expected $foreignBefore -Message '启动场景：fixture 外部同名 MaaEnd/MXU 进程 PID 集合与场景开始前完全一致（未触碰真实进程）'
 
         # 5) 关闭 GUI，核对 lastRoot 与最终干净文件状态
         Close-GuiMain -Proc $start.Proc
@@ -1715,6 +1753,446 @@ function Invoke-DelayOnlyScenario {
     Write-Info ("仅连接等待场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
 }
 
+# 扩展场景 E：版本“不修改（保持原版本）”+ 仅传送（v0.3.0 版本下拉第 4 项）
+# 选“不修改（保持原版本）”后只勾库存转移：不追加 --version-status、不校验版本、version 始终 beta.3、无版本 meta；
+# 传送补丁生效 → Patched=true（版本可识别+传送+节点）→ 摘要“已是最新”；还原后全部恢复且无版本还原日志。
+function Invoke-VersionKeepScenario {
+    Write-Step '扩展场景 E：版本“不修改（保持原版本）”+ 仅传送（v0.3.0 第 4 个版本选项）'
+    $base = Join-Path $script:TempBase 'versionkeep'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    Build-Fixture -Root $root -LocalDir $local
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    $zipPath = Join-Path $root 'tasks\setting\Zipline.json'
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+    $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+    $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
+    $keepApplied = [ordered]@{
+        '版本'         = '版本：v3.6.0-beta.3'
+        '自动更新'     = '自动更新：未禁用（仍会自动更新）'
+        '库存转移'     = '库存转移：已恢复（默认关闭）'
+        '库存转移流程' = '库存转移流程：已就绪'
+        '快捷键'       = '快捷键：全局'
+        '启动游戏任务' = '启动游戏任务：未启用'
+        '旧版制作兼容' = '旧版制作兼容：未启用'
+        '滑索隐藏选项' = '滑索隐藏选项：未解锁'
+        '连接前等待'   = '连接前等待：12 秒'
+        '补丁状态'     = '补丁状态：已是最新'
+    }
+    $start = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+    $guiPid = $start.Proc.Id
+    [void]$script:TrackedPids.Add($guiPid)
+    Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) '不修改版本场景：启动时出现“用户须知”并已点击确定'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '连接前等待：12 秒') -TimeoutMs 12000 -Message '不修改版本场景初始状态加载'
+    $state = Get-MainState -GuiPid $guiPid
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '不修改版本初始'
+    Assert-CleanUiState -StateText $state -Phase '不修改版本初始'
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) '不修改版本初始：版本下拉默认 = 公测版（普通三项行为不变）'
+
+    # 选第 4 项“不修改（保持原版本）”
+    $r = Invoke-Driver -DriverArgs @('select', $script:TitleMain, '公测版', '不修改（保持原版本）') -GuiPid $guiPid
+    Write-Info ("select: {0}" -f $r)
+    Assert-Contains $r 'SELECT|ok|不修改（保持原版本）|method=uia' '不修改版本场景：UIA 选择版本下拉第 4 项“不修改（保持原版本）”'
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($state.Contains('STATE|ComboBox|不修改（保持原版本）|不修改（保持原版本）|enabled=True')) '不修改版本场景：下拉当前值 = 不修改（保持原版本）'
+    # 仅勾选“库存转移移除强制传送”，其余不动
+    $r = Invoke-Driver -DriverArgs @('toggle', $script:TitleMain, '库存转移移除强制传送', 'on') -GuiPid $guiPid
+    Write-Info ("toggle: {0}" -f $r)
+    Assert-Contains $r 'TOGGLE|ok|库存转移移除强制传送|Off->On|method=uia' '不修改版本场景：UIA 仅勾选“库存转移移除强制传送”'
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($state.Contains('STATE|CheckBox|库存转移移除强制传送|On|')) '不修改版本操作后：库存转移复选框 = On'
+    foreach ($lbl in @('快捷键仅 MaaEnd 前台生效', '解除启动游戏置顶限制', '兼容旧版简易制作/批量制作', '解锁滑索「始终启用」隐藏选项')) {
+        Assert-True ($state.Contains('STATE|CheckBox|' + $lbl + '|Off|')) ("不修改版本操作后：复选框 [{0}] 保持 Off" -f $lbl)
+    }
+    Assert-True ($state.Contains('STATE|ComboBox|不修改（保持原版本）|不修改（保持原版本）|enabled=True')) '不修改版本操作后：版本下拉仍为 不修改（保持原版本）'
+    Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) '不修改版本操作后：连接等待保持 12'
+
+    $applyWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '应用补丁') -GuiPid $guiPid
+    Write-Info ("apply click: {0}" -f $r)
+    Assert-Contains $r 'CLICKED|应用补丁' '不修改版本场景：点击“应用补丁”'
+    $applyOk = $false
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($waitSw.ElapsedMilliseconds -lt ($ApplyTimeoutSec * 1000)) {
+        $intfNow = $null
+        try {
+            $intfNow = Read-JsonFile (Join-Path $root 'interface.json')
+            $itemNow = Read-JsonFile (Join-Path $root 'tasks\ItemTransfer.json')
+            $nodesNow = Read-JsonFile (Join-Path $root 'resource\pipeline\nodes.json')
+        } catch { }
+        if ($null -ne $intfNow) {
+            if ([string]$intfNow.version -ne 'v3.6.0-beta.3') {
+                throw ("不修改版本场景：interface.version 被意外改为 [{0}]（应保持 v3.6.0-beta.3）" -f $intfNow.version)
+            }
+            try {
+                if ((@($itemNow.task[0].option) -contains 'AutoTeleport') -and (@($nodesNow.ItemTransfer.next) -contains 'ItemTransferInBackpack')) {
+                    $dNow = Get-MainDump -GuiPid $guiPid
+                    if ($dNow.Contains('补丁同步完成') -and $dNow.Contains('补丁状态：已是最新') -and $dNow.Contains('版本状态：不修改（保持原版本），跳过版本切换与版本校验。')) { $applyOk = $true; break }
+                }
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $applyOk) {
+        $cd = ''
+        try { $cd = Get-MainDump -GuiPid $guiPid } catch { }
+        throw ("不修改版本场景：等待应用补丁完成超时`n最近日志（尾部）：`n{0}" -f (Get-DumpLogText -Dump $cd -TailLines 30))
+    }
+    Add-Pass '不修改版本场景：应用补丁完成（仅传送生效，版本保持 beta.3）'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '库存转移：已恢复（默认关闭）', '库存转移流程：已就绪', '补丁状态：已是最新', '版本状态：不修改（保持原版本），跳过版本切换与版本校验。', '补丁同步完成') -TimeoutMs 20000 -Message '不修改版本场景应用后的标签与日志'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message '不修改版本应用结束后按钮恢复可用'
+    $applyMs = [int]$applyWatch.ElapsedMilliseconds
+    Write-Info ("不修改版本场景应用完成：{0} ms" -f $applyMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $keepApplied -Phase '不修改版本应用后'
+    Assert-PermissionLabel -Phase '不修改版本应用后'
+    Assert-True ($state.Contains('STATE|CheckBox|库存转移移除强制传送|On|')) '不修改版本应用后：库存转移复选框 = On'
+    foreach ($lbl in @('快捷键仅 MaaEnd 前台生效', '解除启动游戏置顶限制', '兼容旧版简易制作/批量制作', '解锁滑索「始终启用」隐藏选项')) {
+        Assert-True ($state.Contains('STATE|CheckBox|' + $lbl + '|Off|')) ("不修改版本应用后：复选框 [{0}] 保持 Off" -f $lbl)
+    }
+    Assert-True ($state.Contains('STATE|ComboBox|公测版|公测版|enabled=True')) '不修改版本应用后：下拉刷新回当前版本标签 公测版（不保持“不修改”选中）'
+    Assert-True ($state.Contains('STATE|Edit|12|enabled=True')) '不修改版本应用后：连接等待保持 12'
+    Assert-Contains $dump '正在执行补丁动作：--teleport, --unblock-files' '不修改版本应用日志：动作仅 --teleport, --unblock-files（无 --version-status）'
+    Assert-True (-not $dump.Contains('--version-status')) '不修改版本应用日志：完全不出现 --version-status'
+    Assert-Contains $dump '版本状态：不修改（保持原版本），跳过版本切换与版本校验。' '不修改版本应用日志：明确记录跳过版本切换与版本校验'
+    Assert-Contains $dump '补丁同步完成。MaaEnd 进程已结束，下次启动时生效。' '不修改版本应用日志：补丁同步完成'
+    Assert-True ((-not $dump.Contains('补丁同步校验失败')) -and (-not $dump.Contains('[失败]')) -and (-not $dump.Contains('备份失败'))) '不修改版本应用日志无失败项'
+
+    # 文件：interface 完全未改（version 与 imports 均原样）；传送补丁生效；无版本 meta
+    $intf = Read-JsonFile (Join-Path $root 'interface.json')
+    Assert-Equal ([string]$intf.version) 'v3.6.0-beta.3' '不修改版本应用后：interface.version 仍为 v3.6.0-beta.3'
+    Assert-SequenceEqual -Actual @($intf.import) -Expected $script:OriginalImports -Message '不修改版本应用后：interface.import 未变（未追加任务导入）'
+    $item = Read-JsonFile (Join-Path $root 'tasks\ItemTransfer.json')
+    Assert-True (@($item.task[0].option) -contains 'AutoTeleport') '不修改版本应用后：ItemTransfer.task[0].option 含 AutoTeleport'
+    Assert-True (($null -ne $item.option.AutoTeleport) -and ($item.option.AutoTeleport.type -eq 'switch') -and ($item.option.AutoTeleport.default_case -eq 'No')) '不修改版本应用后：ItemTransfer 新增 AutoTeleport switch（默认 No）'
+    Assert-True (@($item.task[0].option) -contains 'WhatToTransfer') '不修改版本应用后：ItemTransfer 保留原 WhatToTransfer 选项'
+    $nodes = Read-JsonFile (Join-Path $root 'resource\pipeline\nodes.json')
+    Assert-True (@($nodes.ItemTransfer.next) -contains 'ItemTransferInBackpack') '不修改版本应用后：nodes.ItemTransfer.next 插入 ItemTransferInBackpack'
+    $patcherNodes = @($nodes.PSObject.Properties | Where-Object { $_.Name -like 'MaaEndPatcher*' })
+    Assert-Equal $patcherNodes.Count 0 '不修改版本应用后：未启用 launch-order，nodes 无 MaaEndPatcher* 节点'
+    $unchanged = @{}
+    foreach ($k in @($snap.Keys)) { if ($k -ne 'tasks\ItemTransfer.json' -and $k -ne 'resource\pipeline\nodes.json') { $unchanged[$k] = $snap[$k] } }
+    Assert-JsonSnapshot -Root $root -Snapshot $unchanged -Phase '不修改版本应用后' -What '除 ItemTransfer/nodes 外的 7 个严格 JSON 未改动（含 interface.json 整份）'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '不修改版本应用后：Zipline.json 未改动（原 JSONC 字节一致）'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '不修改版本应用后：非缓存文件仍 11 个（无生成物）'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'cache\maaend-patcher-version.json'))) '不修改版本应用后：无版本记录 meta（从未执行版本切换）'
+    foreach ($rel in @('tasks\MaaEndPatcherLaunchTasks.json', 'resource\MaaEndPatcherLaunchTask.ps1', 'resource\MaaEndPatcherLaunchTask.vbs')) {
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $rel))) ("  └ 未生成 {0}" -f $rel)
+    }
+    $backupDir = Join-Path $root 'cache\maaend-patcher-backup'
+    $backupFiles = @(Get-ChildItem -LiteralPath $backupDir -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    Assert-True ($backupFiles.Count -gt 0) '不修改版本应用后：生成 ItemTransfer/nodes 备份'
+    $badBackup = @($backupFiles | Where-Object { -not ($_.EndsWith('-ItemTransfer.json') -or $_.EndsWith('-nodes.json')) })
+    Assert-True ($badBackup.Count -eq 0) '不修改版本应用后：备份仅来自 ItemTransfer.json / nodes.json（无 interface 备份/无版本 meta 来源）'
+    Assert-True (@($backupFiles | Where-Object { $_.EndsWith('-ItemTransfer.json') }).Count -gt 0) '  └ 备份包含 ItemTransfer.json'
+    Assert-True (@($backupFiles | Where-Object { $_.EndsWith('-nodes.json') }).Count -gt 0) '  └ 备份包含 nodes.json'
+    Assert-True (@($backupFiles | Where-Object { $_.EndsWith('-interface.json') }).Count -eq 0) '  └ 无 interface.json 备份（未改版本/interface）'
+
+    # 一键还原：恢复初始，且日志无“已恢复初始版本状态”或版本切换
+    $restoreWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-RestoreDialogFlow -GuiPid $guiPid -TimeoutMs ($RestoreTimeoutSec * 1000)
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '库存转移：未恢复（强制传送）', '连接前等待：12 秒', '一键还原完成') -TimeoutMs 20000 -Message '不修改版本场景还原后的主窗体状态'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|应用补丁||enabled=True', 'STATE|Button|一键还原||enabled=True') -TimeoutMs 15000 -Message '不修改版本还原结束后按钮恢复可用'
+    $restoreMs = [int]$restoreWatch.ElapsedMilliseconds
+    Write-Info ("不修改版本场景一键还原完成：{0} ms" -f $restoreMs)
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase '不修改版本还原后'
+    Assert-PermissionLabel -Phase '不修改版本还原后'
+    Assert-CleanUiState -StateText $state -Phase '不修改版本还原后'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase '不修改版本还原后' -What '9 个严格 JSON 全部恢复'
+    Assert-RawFileHash -Path $zipPath -ExpectedHash $zipHash -Message '不修改版本还原后：Zipline.json 字节一致'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '不修改版本还原后：非缓存文件清单与初始一致（11 个）'
+    Assert-GeneratedAndBackupState -Root $root -Phase '不修改版本还原后' -ExpectedBackupSuffixes @('-ItemTransfer.json', '-nodes.json')
+    Assert-True ((-not $dump.Contains('[失败]')) -and (-not $dump.Contains('一键还原存在失败项'))) '不修改版本还原后：还原日志无失败项'
+    Assert-Contains $dump '已一键撤销本工具补丁并清理生成文件' '不修改版本还原后：日志记录已撤销补丁'
+    Assert-True (-not $dump.Contains('已恢复初始版本状态')) '不修改版本还原后：日志无版本恢复动作（版本从未改动，无 meta）'
+
+    Close-GuiMain -Proc $start.Proc
+    Assert-True ($start.Proc.HasExited) '不修改版本场景：GUI 正常退出'
+    $settings = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+    Assert-Equal ([string]$settings.lastRoot) $root '不修改版本场景：退出后 lastRoot = 临时 fixture 目录'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase '不修改版本场景退出后' -What '9 个严格 JSON 仍与初始快照一致'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message '不修改版本场景退出后：非缓存文件仍 11 个'
+    $script:LastScenarioApplyMs = $applyMs
+    $script:LastScenarioRestoreMs = $restoreMs
+    $script:LastScenarioStartMs = 0
+    Write-Info ("不修改版本场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
+}
+
+# 扩展场景 F：v0.3.0 新 UI / CDK 显式授权 / 持久日志 / 事件驱动网络 / Node 运行时标签（只读断言，不点危险按钮）
+# 绝不点击“全局安装 Node.js”/缓存限制按钮（避免写真实用户 PATH / ACL）；CDK 为纯测试值 TEST-CDK-E2E，
+# 仅预置在临时 LOCALAPPDATA settings；只点读取/清除 CDK 的确认框（是/否），断言日志不含 CDK 明文。
+function Invoke-V030UiScenario {
+    Write-Step '扩展场景 F：v0.3.0 新 UI / CDK 显式授权 / 持久日志 / 事件驱动网络 / Node 标签'
+    $base = Join-Path $script:TempBase 'v030ui'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    Build-Fixture -Root $root -LocalDir $local
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $script:ToolHome
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    $cdkPlain = 'TEST-CDK-E2E'
+    $cdkTyped = 'TEST-CDK-TYPED'
+    $keyMaterial = 'MXU-CDK-MaaEnd'
+    $enc = ConvertTo-TestObfuscatedSecret -PlainText $cdkPlain -KeyMaterial $keyMaterial
+    # 预置测试用 saved CDK（仅临时 LOCALAPPDATA settings；绝不触碰真实用户目录/真实 CDK）
+    Write-JsonFile -Path (Join-Path $local 'MaaEndPatcher\settings.json') -Value ([ordered]@{
+        lastRoot                 = $root
+        mirrorChyanCdkProject    = 'MaaEnd'
+        mirrorChyanCdkEncrypted  = $enc
+    })
+    $guiLogPath = Join-Path $local 'MaaEndPatcher\logs\gui.log'
+    $mxuConfigPath = Join-Path $root 'config\mxu-MaaEnd.json'
+    $mxuHash = (Get-FileHash -LiteralPath $mxuConfigPath -Algorithm SHA256).Hash
+    $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+    $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
+    $settingsPath = Join-Path $local 'MaaEndPatcher\settings.json'
+    $nodeVer = ([string](Get-Item -LiteralPath (Join-Path $script:ToolHome 'runtime\node.exe')).VersionInfo.ProductVersion).Trim()
+    if ($nodeVer -notmatch '^v') { $nodeVer = 'v' + $nodeVer }
+    $expectedNodeLabel = 'Node.js 运行时：完整包内置 ' + $nodeVer
+
+    $start = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+    $guiPid = $start.Proc.Id
+    [void]$script:TrackedPids.Add($guiPid)
+    Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) 'v0.3.0 场景：启动时出现“用户须知”并已点击确定'
+    Assert-Contains $start.NoticeDump '限制缓存写入（实验性' 'v0.3.0 用户须知更新：包含缓存限制/不保证流量消耗说明'
+    Assert-Contains $start.NoticeDump '不能保证阻止流量消耗' 'v0.3.0 用户须知更新：明确不保证阻止流量消耗'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '连接前等待：12 秒', '日志文件：') -TimeoutMs 12000 -Message 'v0.3.0 场景初始状态加载'
+    $state = Get-MainState -GuiPid $guiPid
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase 'v0.3.0 初始'
+    Assert-CleanUiState -StateText $state -Phase 'v0.3.0 初始'
+    $uiLog = Get-DumpLogText -Dump $dump -TailLines 500
+    Assert-True (Test-Path -LiteralPath $guiLogPath -PathType Leaf) 'v0.3.0 持久日志：临时 LOCALAPPDATA\MaaEndPatcher\logs\gui.log 已生成'
+    $persisted = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-True (-not [string]::IsNullOrWhiteSpace($persisted)) 'v0.3.0 持久日志：gui.log 非空'
+    Assert-True ([regex]::IsMatch($persisted, '\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] ')) 'v0.3.0 持久日志：每行含 [yyyy-MM-dd HH:mm:ss] 时间戳'
+    Assert-Contains $uiLog ('日志文件：' + $guiLogPath) 'v0.3.0 启动日志（界面）：含“日志文件：<临时 LOCALAPPDATA 路径>”'
+    Assert-Contains $persisted ('日志文件：' + $guiLogPath) 'v0.3.0 启动日志（持久）：含“日志文件：<路径>”'
+    Assert-Contains $uiLog 'MaaEnd 补丁管理工具已启动。' 'v0.3.0 启动日志：含已启动记录'
+    Assert-Contains $persisted 'MaaEnd 补丁管理工具已启动。' 'v0.3.0 持久日志：含启动记录'
+    Assert-Contains $persisted '已恢复上次使用的 MaaEnd 目录：' 'v0.3.0 持久日志：含记住目录恢复记录'
+
+    # 事件驱动网络（无 60 秒定时器/无“自动阻止”旧日志）
+    Assert-Contains $uiLog '计费网络检测已启用事件触发' 'v0.3.0 事件网络：启动日志含“计费网络检测已启用事件触发”'
+    Assert-Contains $uiLog '无周期轮询' 'v0.3.0 事件网络：启动日志含“无周期轮询”'
+    Assert-Contains $persisted '700ms 单次去抖' 'v0.3.0 事件网络：持久日志记录 700ms 单次去抖'
+    Assert-True ((-not $uiLog.Contains('每 60 秒')) -and (-not $persisted.Contains('每 60 秒'))) 'v0.3.0 事件网络：日志不含“每 60 秒”'
+    Assert-True ((-not $uiLog.Contains('自动阻止计费网络下载已启用')) -and (-not $persisted.Contains('自动阻止计费网络下载已启用'))) 'v0.3.0 事件网络：不含旧“自动阻止计费网络下载已启用”日志'
+    Assert-True ((-not $uiLog.Contains('检测周期')) -and (-not $state.Contains('检测周期'))) 'v0.3.0 事件网络：已无“检测周期”输入框/文案'
+    Assert-True ((-not $state.Contains('STATE|CheckBox|自动阻止计费网络下载|')) -and (-not $state.Contains('STATE|Edit|60|enabled=True'))) 'v0.3.0 事件网络：旧自动阻止复选框/60 秒周期控件不存在'
+
+    # 新按钮/重命名/Node 标签；不点击 Node 安装/缓存限制/打开类按钮
+    foreach ($btn in @('限制缓存写入（实验性）', '恢复缓存写入', '解除文件阻止标记', '重新检测网络', '打开 MaaEnd 目录', '打开日志', '读取已保存 CDK（需确认）', '清除本工具保存的 CDK')) {
+        Assert-True ($state.Contains('STATE|Button|' + $btn + '|')) ("v0.3.0 新 UI：按钮 [{0}] 存在" -f $btn)
+    }
+    foreach ($oldBtn in @('禁止下载更新包', '恢复允许下载更新包', '打开目录')) {
+        Assert-True (-not $state.Contains('STATE|Button|' + $oldBtn + '||')) ("v0.3.0 新 UI：旧按钮 [{0}] 已不存在" -f $oldBtn)
+    }
+    Assert-True ($state.Contains('STATE|CheckBox|计费网络时限制缓存写入（实验性，默认关闭）|Off|')) 'v0.3.0 新 UI：缓存自动限制复选框默认 Off（不点击）'
+    Assert-True ($state.Contains('STATE|CheckBox|记住 CDK（混淆保存）|Off|')) 'v0.3.0 CDK：记住 CDK 复选框默认 Off'
+    Assert-True ($dump.Contains($expectedNodeLabel)) ("v0.3.0 Node 行：完整包标签 [{0}]" -f $expectedNodeLabel)
+    Assert-True (-not $dump.Contains('Node.js 运行时：未安装（精简包）')) 'v0.3.0 Node 行：不是精简包标签'
+    Assert-True ($state.Contains('STATE|Button|全局安装 Node.js（使用内置版本）||enabled=True')) 'v0.3.0 Node 行：完整包按钮“全局安装 Node.js（使用内置版本）”存在（未点击，不写真实 PATH）'
+    Assert-True (-not $state.Contains('STATE|Button|一键安装 Node.js 依赖（官方下载）|')) 'v0.3.0 Node 行：无精简包下载按钮'
+    $comboItems = Invoke-Driver -DriverArgs @('combo-items', $script:TitleMain) -GuiPid $guiPid
+    Write-Info 'combo-items:'
+    Write-Host $comboItems
+    Assert-Contains $comboItems 'COMBO_ITEMS|公测版|正式版 / 公测版 / 调试版 / 不修改（保持原版本）' 'v0.3.0：版本下拉恰好 4 项（正式版/公测版/调试版/不修改（保持原版本））'
+    Assert-Contains $comboItems 'COMBO_ITEMS|正式版|正式版 / 公测版' 'v0.3.0：更新频道下拉仅 2 项（正式版/公测版，无 自动）'
+    Assert-Contains $comboItems 'COMBO_ITEMS|自动|自动 / GitHub / MaaEnd 官网 / Mirror酱（CDK）' 'v0.3.0：更新方式（来源）仍有 自动/GitHub/MaaEnd 官网/Mirror酱（CDK）'
+    $comboLines = @($state -split "`r?`n" | Where-Object { $_.StartsWith('STATE|ComboBox|') })
+    Assert-Equal $comboLines.Count 3 'v0.3.0：界面共 3 个下拉（版本/频道/来源）'
+    Assert-Equal (@($comboLines | Where-Object { $_ -like 'STATE|ComboBox|自动|自动|*' }).Count) 1 'v0.3.0：仅更新方式（来源）为 自动，频道不是 自动'
+
+    # CDK：启动不自动读取/填入；输入框为空；日志无自动填充记录、无测试 CDK 明文
+    Assert-True ($state.Contains('STATE|Edit||enabled=True')) 'v0.3.0 CDK：启动后 CDK 输入框为空'
+    Assert-True (-not $state.Contains($cdkPlain)) 'v0.3.0 CDK：启动后输入框未自动填入预置保存的 CDK'
+    Assert-True ((-not $uiLog.Contains('已从 MXU 配置读取并解密')) -and (-not $uiLog.Contains('自动填入')) -and (-not $uiLog.Contains('已载入本工具保存的 CDK'))) 'v0.3.0 CDK：启动日志无自动读取/自动填入记录'
+    Assert-True (-not $uiLog.Contains($cdkPlain)) 'v0.3.0 CDK：界面日志无 CDK 明文'
+    Assert-True (-not $persisted.Contains($cdkPlain)) 'v0.3.0 CDK：持久日志无 CDK 明文'
+    $seedSettings = Read-JsonFile $settingsPath
+    Assert-Equal ([string]$seedSettings.mirrorChyanCdkEncrypted) $enc 'v0.3.0 CDK：预置 saved CDK 仍保留在临时 settings（混淆值）'
+    Assert-Equal ([string]$seedSettings.mirrorChyanCdkProject) 'MaaEnd' 'v0.3.0 CDK：预置 saved CDK project 仍保留'
+    Assert-RawFileHash -Path $mxuConfigPath -ExpectedHash $mxuHash -Message 'v0.3.0 CDK：MXU 配置未被自动读取流程修改'
+
+    # 读取 CDK：先点“否”取消 → 不填入；再点“是”确认 → 填入；日志仅确认记录，不含明文
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '读取已保存 CDK（需确认）') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|读取已保存 CDK（需确认）' 'v0.3.0 CDK：点击“读取已保存 CDK（需确认）”按钮'
+    $readConfirm = Wait-DialogDump -Title '读取已保存 CDK（需确认）' -GuiPid $guiPid -Needle '将从该目录的 MXU 配置' -TimeoutMs 8000
+    Assert-Contains $readConfirm '读取结果不会写入日志' 'v0.3.0 CDK：读取确认框说明读取结果不写入日志'
+    Assert-True ($readConfirm.Contains('是(&Y)') -and $readConfirm.Contains('否(&N)')) 'v0.3.0 CDK：读取确认框提供 是(&Y)/否(&N)'
+    $r = Invoke-Driver -DriverArgs @('click', '读取已保存 CDK（需确认）', '否(&N)') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|否(&N)' 'v0.3.0 CDK：读取确认框点“否(&N)”取消'
+    $gone = Invoke-Driver -DriverArgs @('wait-gone', '读取已保存 CDK（需确认）', '5000') -GuiPid $guiPid
+    Assert-Contains $gone 'GONE|读取已保存 CDK（需确认）' 'v0.3.0 CDK：读取确认框关闭'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Edit||enabled=True') -TimeoutMs 5000 -Message 'v0.3.0 CDK：取消读取后输入框保持为空'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('用户取消读取已保存 CDK。') -TimeoutMs 6000 -Message 'v0.3.0 CDK：取消读取日志'
+    Assert-Contains $dump '用户取消读取已保存 CDK。' 'v0.3.0 CDK：取消读取后日志记录用户取消'
+    Assert-True (-not $state.Contains($cdkPlain)) 'v0.3.0 CDK：取消读取后输入框仍未填入'
+    Assert-RawFileHash -Path $mxuConfigPath -ExpectedHash $mxuHash -Message 'v0.3.0 CDK：取消读取后 MXU 配置不变'
+
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '读取已保存 CDK（需确认）') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|读取已保存 CDK（需确认）' 'v0.3.0 CDK：再次点击“读取已保存 CDK（需确认）”'
+    $readConfirm = Wait-DialogDump -Title '读取已保存 CDK（需确认）' -GuiPid $guiPid -Needle '将从该目录的 MXU 配置' -TimeoutMs 8000
+    $r = Invoke-Driver -DriverArgs @('click', '读取已保存 CDK（需确认）', '是(&Y)') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|是(&Y)' 'v0.3.0 CDK：读取确认框点“是(&Y)”确认'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Edit|' + $cdkPlain + '|enabled=True') -TimeoutMs 8000 -Message 'v0.3.0 CDK：确认读取后输入框填入 saved CDK'
+    Assert-True ($state.Contains('STATE|Edit|' + $cdkPlain + '|enabled=True')) 'v0.3.0 CDK：经确认后 CDK 输入框 = 预置 saved CDK'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('经用户确认已从 MXU/本工具设置读取 CDK（不写入日志）。') -TimeoutMs 6000 -Message 'v0.3.0 CDK：读取成功日志'
+    $uiLog = Get-DumpLogText -Dump $dump -TailLines 500
+    $persisted = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-Contains $uiLog '经用户确认已从 MXU/本工具设置读取 CDK（不写入日志）。' 'v0.3.0 CDK：界面日志仅记录经确认读取（不写值）'
+    Assert-Contains $persisted '经用户确认已从 MXU/本工具设置读取 CDK（不写入日志）。' 'v0.3.0 CDK：持久日志同样仅记录经确认读取'
+    Assert-True (-not $uiLog.Contains($cdkPlain)) 'v0.3.0 CDK：读取后界面日志仍不含 CDK 明文'
+    Assert-True (-not $persisted.Contains($cdkPlain)) 'v0.3.0 CDK：读取后持久日志仍不含 CDK 明文'
+    $settingsAfterRead = Read-JsonFile $settingsPath
+    Assert-Equal ([string]$settingsAfterRead.mirrorChyanCdkEncrypted) $enc 'v0.3.0 CDK：读取不改变临时 settings 中的 saved CDK'
+    Assert-RawFileHash -Path $mxuConfigPath -ExpectedHash $mxuHash -Message 'v0.3.0 CDK：读取不修改 MXU 配置'
+
+    # 清除 CDK：先取消（不清），再确认（清 settings 键 + 清空输入，不改 MXU）
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '清除本工具保存的 CDK') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|清除本工具保存的 CDK' 'v0.3.0 CDK：点击“清除本工具保存的 CDK”按钮'
+    $clearConfirm = Wait-DialogDump -Title '清除本工具保存的 CDK' -GuiPid $guiPid -Needle '不会修改 MXU 配置文件' -TimeoutMs 8000
+    Assert-Contains $clearConfirm '不会修改 MXU 配置文件' 'v0.3.0 CDK：清除确认框说明不修改 MXU 配置文件'
+    Assert-Contains $clearConfirm '不会删除 MXU 中保存的 CDK' 'v0.3.0 CDK：清除确认框说明不删除 MXU 中 CDK'
+    Assert-True ($clearConfirm.Contains('是(&Y)') -and $clearConfirm.Contains('否(&N)')) 'v0.3.0 CDK：清除确认框提供 是(&Y)/否(&N)'
+    $r = Invoke-Driver -DriverArgs @('click', '清除本工具保存的 CDK', '否(&N)') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|否(&N)' 'v0.3.0 CDK：清除确认框点“否(&N)”取消'
+    $gone = Invoke-Driver -DriverArgs @('wait-gone', '清除本工具保存的 CDK', '5000') -GuiPid $guiPid
+    Assert-Contains $gone 'GONE|清除本工具保存的 CDK' 'v0.3.0 CDK：清除确认框关闭'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Edit|' + $cdkPlain + '|enabled=True') -TimeoutMs 5000 -Message 'v0.3.0 CDK：取消清除后输入框仍保留 CDK'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('用户取消清除本工具保存的 CDK。') -TimeoutMs 6000 -Message 'v0.3.0 CDK：取消清除日志'
+    Assert-Contains $dump '用户取消清除本工具保存的 CDK。' 'v0.3.0 CDK：取消清除后日志记录用户取消'
+    $settingsAfterCancel = Read-JsonFile $settingsPath
+    Assert-Equal ([string]$settingsAfterCancel.mirrorChyanCdkEncrypted) $enc 'v0.3.0 CDK：取消清除后 settings 中 saved CDK 仍在'
+
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '清除本工具保存的 CDK') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|清除本工具保存的 CDK' 'v0.3.0 CDK：再次点击“清除本工具保存的 CDK”'
+    $clearConfirm = Wait-DialogDump -Title '清除本工具保存的 CDK' -GuiPid $guiPid -Needle '不会修改 MXU 配置文件' -TimeoutMs 8000
+    $r = Invoke-Driver -DriverArgs @('click', '清除本工具保存的 CDK', '是(&Y)') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|是(&Y)' 'v0.3.0 CDK：清除确认框点“是(&Y)”确认'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Edit||enabled=True') -TimeoutMs 8000 -Message 'v0.3.0 CDK：确认清除后输入框清空'
+    Assert-True (-not $state.Contains('STATE|Edit|' + $cdkPlain + '|')) 'v0.3.0 CDK：清除后输入框不再含 saved CDK'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('已清除本工具保存的 CDK（未修改 MXU 配置）。') -TimeoutMs 6000 -Message 'v0.3.0 CDK：清除成功日志'
+    $uiLog = Get-DumpLogText -Dump $dump -TailLines 500
+    $persisted = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-Contains $uiLog '已清除本工具保存的 CDK（未修改 MXU 配置）。' 'v0.3.0 CDK：界面日志记录已清除且未改 MXU'
+    Assert-Contains $persisted '已清除本工具保存的 CDK（未修改 MXU 配置）。' 'v0.3.0 CDK：持久日志记录已清除且未改 MXU'
+    $settingsAfterClear = Read-JsonFile $settingsPath
+    $settingProps = @($settingsAfterClear.PSObject.Properties | ForEach-Object { $_.Name })
+    Assert-True ($settingProps -notcontains 'mirrorChyanCdkEncrypted') 'v0.3.0 CDK：清除后临时 settings 无 mirrorChyanCdkEncrypted 键'
+    Assert-True ($settingProps -notcontains 'mirrorChyanCdkProject') 'v0.3.0 CDK：清除后临时 settings 无 mirrorChyanCdkProject 键'
+    Assert-Equal ([string]$settingsAfterClear.lastRoot) $root 'v0.3.0 CDK：清除仅移除 CDK 键，settings.lastRoot 保留'
+    Assert-RawFileHash -Path $mxuConfigPath -ExpectedHash $mxuHash -Message 'v0.3.0 CDK：清除不修改 MXU 配置文件（字节一致）'
+    Assert-True (-not $uiLog.Contains($cdkPlain)) 'v0.3.0 CDK：清除后界面日志不含 CDK 明文'
+    Assert-True (-not $persisted.Contains($cdkPlain)) 'v0.3.0 CDK：清除后持久日志不含 CDK 明文'
+
+    # 清除后再点读取：先确认，再提示“未找到已保存的 CDK”
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '读取已保存 CDK（需确认）') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|读取已保存 CDK（需确认）' 'v0.3.0 CDK：清除后再次点击读取'
+    $readConfirm = Wait-DialogDump -Title '读取已保存 CDK（需确认）' -GuiPid $guiPid -Needle '将从该目录的 MXU 配置' -TimeoutMs 8000
+    $r = Invoke-Driver -DriverArgs @('click', '读取已保存 CDK（需确认）', '是(&Y)') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|是(&Y)' 'v0.3.0 CDK：清除后读取确认框点“是(&Y)”'
+    $notFound = Wait-DialogDump -Title '读取已保存 CDK' -GuiPid $guiPid -Needle '未找到已保存的 CDK' -TimeoutMs 8000
+    Assert-Contains $notFound '未找到已保存的 CDK' 'v0.3.0 CDK：无 saved CDK 时提示“未找到已保存的 CDK”'
+    Assert-Contains $notFound '请手动填写' 'v0.3.0 CDK：无 saved CDK 提示手动填写'
+    $r = Invoke-Driver -DriverArgs @('click', '读取已保存 CDK', '确定') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|确定' 'v0.3.0 CDK：关闭“未找到已保存的 CDK”提示'
+    $gone = Invoke-Driver -DriverArgs @('wait-gone', '读取已保存 CDK', '5000') -GuiPid $guiPid
+    Assert-Contains $gone 'GONE|读取已保存 CDK' 'v0.3.0 CDK：“未找到已保存的 CDK”提示框关闭'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('未找到已保存的 CDK（MXU 配置与本工具设置均无可用记录）。') -TimeoutMs 6000 -Message 'v0.3.0 CDK：未找到保存的 CDK 日志'
+    Assert-Contains $dump '未找到已保存的 CDK（MXU 配置与本工具设置均无可用记录）。' 'v0.3.0 CDK：日志记录未找到已保存的 CDK'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Edit||enabled=True') -TimeoutMs 5000 -Message 'v0.3.0 CDK：未找到时输入框保持为空'
+    Assert-True (-not $state.Contains($cdkTyped)) 'v0.3.0 CDK：未找到时未填入任何值'
+
+    # 不勾“记住 CDK”时手动输入 CDK：不保存、不写日志、不自动填充；刷新后仍保留输入，重启后为空
+    Assert-True ($state.Contains('STATE|CheckBox|记住 CDK（混淆保存）|Off|')) 'v0.3.0 CDK：输入前“记住 CDK”保持 Off'
+    $r = Invoke-Driver -DriverArgs @('set-edit', $script:TitleMain, '__EMPTY__', $cdkTyped) -GuiPid $guiPid
+    Write-Info ("set-edit cdk: {0}" -f $r)
+    Assert-Contains $r ('SET_EDIT|ok|' + $cdkTyped + '|method=uia') 'v0.3.0 CDK：UIA 手动输入测试 CDK（不勾记住）'
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($state.Contains('STATE|Edit|' + $cdkTyped + '|enabled=True')) 'v0.3.0 CDK：输入框显示手动输入的测试 CDK'
+    Assert-True ($state.Contains('STATE|CheckBox|记住 CDK（混淆保存）|Off|')) 'v0.3.0 CDK：记住 CDK 仍为 Off'
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '刷新状态') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|刷新状态' 'v0.3.0 CDK：点击“刷新状态”'
+    Start-Sleep -Milliseconds 600
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($state.Contains('STATE|Edit|' + $cdkTyped + '|enabled=True')) 'v0.3.0 CDK：同目录刷新不自动清空/不自动读取 CDK 输入'
+    $settingsAfterType = Read-JsonFile $settingsPath
+    $settingProps2 = @($settingsAfterType.PSObject.Properties | ForEach-Object { $_.Name })
+    Assert-True ($settingProps2 -notcontains 'mirrorChyanCdkEncrypted') 'v0.3.0 CDK：不勾记住时输入 CDK 后 settings 无 CDK 加密键（不保存）'
+    Assert-True ($settingProps2 -notcontains 'mirrorChyanCdkProject') 'v0.3.0 CDK：不勾记住时输入 CDK 后 settings 无 CDK project 键'
+    $dump = Get-MainDump -GuiPid $guiPid
+    $uiLog = Get-DumpLogText -Dump $dump -TailLines 500
+    $persisted = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-True (-not $uiLog.Contains($cdkTyped)) 'v0.3.0 CDK：手动输入值不写入界面日志'
+    Assert-True (-not $persisted.Contains($cdkTyped)) 'v0.3.0 CDK：手动输入值不写入持久日志'
+    Assert-True (-not $persisted.Contains($cdkPlain)) 'v0.3.0 CDK：持久日志始终无任何 CDK 明文'
+    Assert-RawFileHash -Path $mxuConfigPath -ExpectedHash $mxuHash -Message 'v0.3.0 CDK：手动输入不修改 MXU 配置'
+
+    # PowerShell 调用栈绝不进入日志
+    foreach ($marker in @('powershell.exe', '所在位置', 'CategoryInfo')) {
+        Assert-True (-not $uiLog.Contains($marker)) ("v0.3.0 日志：界面日志不含 PowerShell 调用栈标记 [{0}]" -f $marker)
+        Assert-True (-not $persisted.Contains($marker)) ("v0.3.0 日志：持久日志不含 PowerShell 调用栈标记 [{0}]" -f $marker)
+    }
+
+    # 关闭 GUI（未勾记住的手动 CDK 不落盘）；重启后 CDK 输入框为空，持久日志保留两次启动记录
+    Close-GuiMain -Proc $start.Proc
+    Assert-True ($start.Proc.HasExited) 'v0.3.0 场景：第 1 个 GUI 正常退出'
+    $settingsAtClose = Read-JsonFile $settingsPath
+    $settingProps3 = @($settingsAtClose.PSObject.Properties | ForEach-Object { $_.Name })
+    Assert-True (($settingProps3 -notcontains 'mirrorChyanCdkEncrypted') -and ($settingProps3 -notcontains 'mirrorChyanCdkProject')) 'v0.3.0 CDK：关闭后 settings 仍无 CDK 键（未勾记住不保存）'
+    $persistedBeforeRestart = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-True (-not $persistedBeforeRestart.Contains($cdkTyped)) 'v0.3.0 CDK：关闭后持久日志不含手动输入 CDK'
+    $logLenBefore = $persistedBeforeRestart.Length
+
+    $second = Open-GuiToMain -TimeoutMs ($StartupTimeoutSec * 1000)
+    $guiPid2 = $second.Proc.Id
+    [void]$script:TrackedPids.Add($guiPid2)
+    Assert-True ($null -ne $second.NoticeDump -and $second.NoticeDump.Length -gt 0) 'v0.3.0 场景：重启时再次出现“用户须知”并已点击确定'
+    $dump2 = Wait-MainDump -GuiPid $guiPid2 -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', '日志文件：') -TimeoutMs 12000 -Message 'v0.3.0 场景重启后的初始状态'
+    $state2 = Get-MainState -GuiPid $guiPid2
+    Update-StatusLabels -Dump $dump2
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase 'v0.3.0 重启后'
+    Assert-CleanUiState -StateText $state2 -Phase 'v0.3.0 重启后'
+    Assert-True ($state2.Contains('STATE|Edit||enabled=True')) 'v0.3.0 CDK：重启后 CDK 输入框为空（未自动回填）'
+    Assert-True (-not $state2.Contains($cdkTyped)) 'v0.3.0 CDK：重启后不含上次未保存的手动输入'
+    Assert-True (-not $state2.Contains($cdkPlain)) 'v0.3.0 CDK：重启后不含已清除的 saved CDK'
+    $persisted2 = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-True ($persisted2.Length -gt $logLenBefore) 'v0.3.0 持久日志：重启后继续追加（跨会话保留）'
+    $startupMark = [regex]::Matches($persisted2, [regex]::Escape('MaaEnd 补丁管理工具已启动。')).Count
+    Assert-True ($startupMark -ge 2) 'v0.3.0 持久日志：包含两次启动记录'
+    Assert-True (-not $persisted2.Contains($cdkTyped)) 'v0.3.0 持久日志：重启后仍不含手动输入 CDK'
+    Assert-True (-not $persisted2.Contains($cdkPlain)) 'v0.3.0 持久日志：重启后仍不含 saved CDK 明文'
+    Assert-Contains $persisted2 '无周期轮询' 'v0.3.0 持久日志：重启后仍有事件触发网络日志'
+
+    Close-GuiMain -Proc $second.Proc
+    Assert-True ($second.Proc.HasExited) 'v0.3.0 场景：第 2 个 GUI 正常退出'
+    $settingsFinal = Read-JsonFile $settingsPath
+    Assert-Equal ([string]$settingsFinal.lastRoot) $root 'v0.3.0 场景：退出后 lastRoot = 临时 fixture 目录'
+    $settingProps4 = @($settingsFinal.PSObject.Properties | ForEach-Object { $_.Name })
+    Assert-True (($settingProps4 -notcontains 'mirrorChyanCdkEncrypted') -and ($settingProps4 -notcontains 'mirrorChyanCdkProject')) 'v0.3.0 场景：最终临时 settings 无任何 CDK 键'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase 'v0.3.0 场景退出后' -What '9 个严格 JSON 仍与初始快照一致'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'v0.3.0 场景退出后：非缓存文件仍 11 个'
+    Assert-RawFileHash -Path $mxuConfigPath -ExpectedHash $mxuHash -Message 'v0.3.0 场景退出后：MXU 配置始终未改（字节一致）'
+    $script:LastScenarioApplyMs = 0
+    $script:LastScenarioRestoreMs = 0
+    $script:LastScenarioStartMs = 0
+    Write-Info ("v0.3.0 UI/CDK/日志场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
+}
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -1757,6 +2235,11 @@ try {
     $script:GuiDir = Join-Path $script:TempBase 'gui'
     $script:GuiScript = Join-Path $script:GuiDir 'MaaEndPatcherGUI.ps1'
     New-Item -ItemType Directory -Path (Join-Path $script:TempBase 'fixture'), $script:LocalAppData, $script:GuiDir -Force | Out-Null
+
+    # 用户真实 MaaEnd/MXU 可能正在运行：先快照 fixture 外部的同名进程 PID 集合。
+    # 本测试绝不结束/重启它们；只操作 fixture 内 dummy，并在全部场景结束后断言该集合完全不变。
+    $script:ExternalMaaEndBefore = @(Get-ExternalMaaEndProcesses)
+    Write-Info ("测试开始前 fixture 外部同名 MaaEnd/MXU 进程 PID 快照：{0}" -f (($script:ExternalMaaEndBefore | ForEach-Object { [string]$_ }) -join ', '))
 
     Write-Step '1/8 编译 UIA 驱动并准备临时 GUI 副本'
     $driverSource = Join-Path $PSScriptRoot 'gui-e2e-driver.cs'
@@ -2022,6 +2505,22 @@ try {
     $swDelayOnlyScenario = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-DelayOnlyScenario
     [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'delay-only(仅 connect-delay 12→10/N-02)'; Assertions = ($script:PassCount - $beforeDelayOnly); Seconds = [math]::Round($swDelayOnlyScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs; StartMs = 0 })
+
+    # ---- 扩展场景 E：版本“不修改（保持原版本）”+ 仅传送（v0.3.0 版本下拉第 4 项） ----
+    $beforeVersionKeep = $script:PassCount
+    $swVersionKeepScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-VersionKeepScenario
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'version-keep(不修改版本+仅传送/v0.3.0)'; Assertions = ($script:PassCount - $beforeVersionKeep); Seconds = [math]::Round($swVersionKeepScenario.Elapsed.TotalSeconds, 1); ApplyMs = $script:LastScenarioApplyMs; RestoreMs = $script:LastScenarioRestoreMs; StartMs = 0 })
+
+    # ---- 扩展场景 F：v0.3.0 新 UI / CDK 显式授权 / 持久日志 / 事件网络 / Node 标签 ----
+    $beforeV030Ui = $script:PassCount
+    $swV030UiScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-V030UiScenario
+    [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'v030-ui-cdk-log(新UI/CDK授权/持久日志/事件网络)'; Assertions = ($script:PassCount - $beforeV030Ui); Seconds = [math]::Round($swV030UiScenario.Elapsed.TotalSeconds, 1); ApplyMs = 0; RestoreMs = 0; StartMs = 0 })
+
+    # 全测试前后 fixture 外部的同名 MaaEnd/MXU 进程 PID 集合必须完全一致（真实安装/真实运行中进程绝不被触碰）。
+    $externalAfter = @(Get-ExternalMaaEndProcesses)
+    Assert-SequenceEqual -Actual $externalAfter -Expected $script:ExternalMaaEndBefore -Message '全测试前后 fixture 外部同名 MaaEnd/MXU 进程 PID 集合完全不变（未触碰真实运行/安装）'
 
     $totalSec = Get-ElapsedSeconds
     Write-Step '全部场景通过'

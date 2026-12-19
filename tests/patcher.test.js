@@ -1261,6 +1261,17 @@ test('版本元数据丢失时版本还原优先最早同 base 备份，避免�
   assert.equal(readJson(path.join(root, 'interface.json')).version, 'v3.6.0-beta.3');
 });
 
+test('未应用传送补丁时一键还原不误报“已不是本工具补丁后的状态”', (t) => {
+  const root = createReleaseFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logger = makeLogger();
+  assert.equal(runCli([root, '--restore-all'], { logger }), 0, closeLogs(logger));
+  const log = closeLogs(logger);
+  assert.match(log, /tasks\/ItemTransfer\.json 已是原始状态/);
+  assert.match(log, /Pipeline 中不存在 ItemTransferInBackpack 分支，已是原始状态/);
+  assert.doesNotMatch(log, /已不是本工具补丁后的状态/);
+});
+
 test('旧版制作已在原生版本存在时跳过，不产生重复任务', (t) => {
   const root = createReleaseFixture();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

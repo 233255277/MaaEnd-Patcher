@@ -493,7 +493,7 @@ test('findWindowsAsset 对无匹配或非法输入返回 null', () => {
   assert.equal(findWindowsAsset('not-an-array'), null);
 });
 
-test('validateChannel 与 parseArgs 仅接受 stable/beta，留空自动，多余参数报错', () => {
+test('validateChannel 与 parseArgs 仅接受 stable/beta，留空默认 stable，多余参数报错', () => {
   assert.equal(validateChannel(undefined), null);
   assert.equal(validateChannel(null), null);
   assert.equal(validateChannel(''), null);
@@ -617,7 +617,7 @@ test('CLI 成功时 stdout 只有约定字段的 JSON（本地 fetch 桩）', (t
   assert.deepEqual(stub.calls(), [GITHUB_API]);
 });
 
-test('CLI 未传频道时根据去除 custom 后的预发布版本自动选择 beta', (t) => {
+test('CLI 未传频道时默认正式版（stable），不再按原始版本自动选择 beta', (t) => {
   const root = makeTempDir(t);
   writeInterface(root, { version: '2.0.0-beta.1-custom.3' });
   const stub = createFetchStub(t, {
@@ -630,12 +630,12 @@ test('CLI 未传频道时根据去除 custom 后的预发布版本自动选择 b
   const info = JSON.parse(result.stdout);
   assert.deepEqual(info, {
     current: '2.0.0-beta.1',
-    latest: 'v2.1.0-beta.1',
+    latest: 'v2.0.0',
     hasUpdate: true,
-    channel: 'beta',
-    releaseNote: '公测版更新说明',
-    downloadUrl: 'https://example.invalid/MaaEnd-win-x86_64-v2.1.0-beta.1.zip',
-    fileSize: 234567,
+    channel: 'stable',
+    releaseNote: '稳定版更新说明',
+    downloadUrl: 'https://example.invalid/MaaEnd-win-x86_64-v2.0.0.zip',
+    fileSize: 123456,
     updateType: 'full',
     downloadSource: 'github',
     errorCode: 0,

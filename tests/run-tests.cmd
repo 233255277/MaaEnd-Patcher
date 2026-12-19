@@ -36,5 +36,9 @@ echo === Running GUI settings tests ===
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests\gui-settings.test.ps1"
 if errorlevel 1 exit /b 1
 
+echo === Running Node.js dependency installer tests ===
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests\node-install.test.ps1"
+if errorlevel 1 exit /b 1
+
 echo [OK] All tests passed.
 exit /b 0

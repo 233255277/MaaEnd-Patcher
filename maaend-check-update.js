@@ -15,7 +15,7 @@
  *
  * 用法：
  *   runtime\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta]
- * 不传目录时使用脚本所在目录；频道不传时根据原始版本自动选择。
+ * 不传目录时使用脚本所在目录；频道不传时默认 stable（正式版）；不再提供“自动频道”。
  */
 'use strict';
 
@@ -607,7 +607,7 @@ function validateChannel(value) {
   const channel = String(value).trim().toLowerCase();
   if (!channel) return null;
   if (channel === 'stable' || channel === 'beta') return channel;
-  throw new Error(`无效的更新频道 "${value}"：仅支持 stable 或 beta（留空则自动选择）`);
+  throw new Error(`无效的更新频道 "${value}"：仅支持 stable 或 beta（留空则默认 stable 正式版）`);
 }
 
 function parseArgs(argv = process.argv.slice(2), defaultRoot = ROOT) {
@@ -656,7 +656,7 @@ function parseArgs(argv = process.argv.slice(2), defaultRoot = ROOT) {
 
   if (positionals.length > 2) {
     throw new Error(
-      '参数过多：用法为 runtime\\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|github|official|mirror] [--cdk <CDK>]'
+      '参数过多：用法为 runtime\\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta]（默认 stable） [--source auto|github|official|mirror] [--cdk <CDK>]'
     );
   }
   const rootArg = positionals[0];
@@ -707,7 +707,8 @@ async function checkUpdate(root, channelArg, options = {}) {
     );
   }
 
-  const channel = channelArg || (/beta|rc/i.test(current) ? 'beta' : 'stable');
+  // 删除原先按当前版本自动选择频道的逻辑：未指定频道时默认正式版（stable）。
+  const channel = channelArg || 'stable';
   const source = validateSource(options.source);
   const cdk = String(options.cdk || '').trim();
   if (source === 'mirror' && !cdk) {
@@ -795,7 +796,7 @@ async function checkUpdate(root, channelArg, options = {}) {
 function printUsage() {
   console.log(
     [
-      '用法: runtime\\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta] [--source auto|github|official|mirror] [--cdk <CDK>]',
+      '用法: runtime\\node.exe maaend-check-update.js [MaaEnd安装目录] [stable|beta]（默认 stable 正式版） [--source auto|github|official|mirror] [--cdk <CDK>]',
       '说明: 外置更新检查核心（供 GUI 调用，内部脚本）；--cdk 仅用于 Mirror酱，也可用环境变量 MIRRORCHYAN_CDK；不写入日志或标准输出。',
       '帮助: --help / -h / /?',
     ].join('\n')

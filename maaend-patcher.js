@@ -2653,6 +2653,15 @@ class Patcher {
     const itemFile = path.join(this.getTasksDir(), 'ItemTransfer.json');
     if (fs.existsSync(itemFile)) {
       const currentItem = this.readJson(itemFile);
+      const currentTask = Array.isArray(currentItem.task) ? currentItem.task[0] : null;
+      const currentLooksPatched = !!(
+        (currentTask && Array.isArray(currentTask.option) && currentTask.option.includes('AutoTeleport')) ||
+        (currentItem.option && currentItem.option.AutoTeleport)
+      );
+      if (!currentLooksPatched) {
+        this.log.info('tasks/ItemTransfer.json 已是原始状态（未发现 AutoTeleport 补丁），无需还原');
+        results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'already-clean' });
+      } else {
       let matchingBackup = null;
       for (const backup of this.listBackups('ItemTransfer.json').slice().reverse()) {
         try {
@@ -2681,6 +2690,7 @@ class Patcher {
         );
         results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'not-patched-or-updated' });
       }
+      }
     } else {
       results.push({ name: 'itemtransfer-revert', skipped: true, reason: 'no-backup-or-missing' });
     }
@@ -2693,18 +2703,22 @@ class Patcher {
     try {
       const data = this.readJson(nodeFile);
       const next = data.ItemTransfer && data.ItemTransfer.next;
+      const nextList = Array.isArray(next) ? next : typeof next === 'string' ? [next] : [];
+      const hasBackpackBranch = nextList.includes('ItemTransferInBackpack');
       // 只有当前节点文件仍与本工具某次补丁后的结构一致时才移除分支；
       // 若 MaaEnd 已更新 pipeline（含原生分支或其它新字段），不动当前文件。
       let isStillOurPatch = false;
-      for (const backup of this.listBackups(path.basename(nodeFile)).slice().reverse()) {
-        try {
-          const expected = simulateTeleportNodesPatch(this.readJson(backup.file));
-          if (expected && deepEqualJson(expected, data)) {
-            isStillOurPatch = true;
-            break;
+      if (hasBackpackBranch) {
+        for (const backup of this.listBackups(path.basename(nodeFile)).slice().reverse()) {
+          try {
+            const expected = simulateTeleportNodesPatch(this.readJson(backup.file));
+            if (expected && deepEqualJson(expected, data)) {
+              isStillOurPatch = true;
+              break;
+            }
+          } catch (_) {
+            // 跳过损坏备份
           }
-        } catch (_) {
-          // 跳过损坏备份
         }
       }
       let changed = false;
@@ -2720,6 +2734,9 @@ class Patcher {
         this.writeJson(nodeFile, data);
         this.log.info('已撤销 Pipeline 补丁（从 ItemTransfer.next 移除新增的 ItemTransferInBackpack 分支）');
         results.push({ name: 'nodes-revert', patched: true });
+      } else if (!hasBackpackBranch) {
+        this.log.info('Pipeline 中不存在 ItemTransferInBackpack 分支，已是原始状态，无需还原');
+        results.push({ name: 'nodes-revert', skipped: true, reason: 'already-clean' });
       } else {
         results.push({ name: 'nodes-revert', skipped: true, reason: 'not-patched-or-missing' });
       }
