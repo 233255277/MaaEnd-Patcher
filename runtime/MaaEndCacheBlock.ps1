@@ -1,4 +1,4 @@
-﻿# MaaEnd 缓存重定向 + 阻止更新下载
+﻿# MaaEnd 缓存重定向 + 限制缓存写入（实验性；仅减少落盘缓存，不保证阻止 MaaEnd 联网或节省流量）
 # 用法:
 #   powershell -ExecutionPolicy Bypass -File MaaEndCacheBlock.ps1 -Action Block -MaaEndDir "D:\MaaEnd"
 #   powershell -ExecutionPolicy Bypass -File MaaEndCacheBlock.ps1 -Action Unblock -MaaEndDir "D:\MaaEnd"
@@ -427,7 +427,7 @@ function Save-PreBlockAclSnapshot {
             return
         }
         if ($denied) {
-            # 已处于阻止状态（例如上次 Block 后异常退出）：保留最早的原始快照，避免把 deny 保存成原始 ACL。
+            # 已处于限制状态（例如上次 Block 后异常退出）：保留最早的原始快照，避免把 deny 保存成原始 ACL。
             Write-Host '沿用已有 ACL 快照（当前 cache 目录已处于拒绝写入状态）。'
             return
         }
@@ -581,15 +581,15 @@ function Invoke-CacheBlock {
 
     # 3. 拒绝当前用户对 cache 目录写入/创建/删除子项
     Invoke-Native -FilePath 'icacls.exe' -Arguments @($cacheDir, '/deny', "$user`:(WD,AD,DC)") | Out-Null
-    # 4. 校验阻止确实生效：拒绝规则存在，且实际写入失败。未确认生效则返回失败，GUI 不会写入持久化状态。
+    # 4. 校验写入限制确实生效：拒绝规则存在，且实际写入失败。未确认生效则返回失败，GUI 不会写入持久化状态。
     if (-not (Test-CurrentUserDeniedOnCacheDir)) {
         throw "已执行拒绝写入，但未能确认拒绝规则生效：$cacheDir"
     }
     if (Test-CurrentUserCanWriteCacheDir) {
-        throw "已添加拒绝规则，但 cache 目录仍可写入，未能确认阻止生效：$cacheDir"
+        throw "已添加拒绝规则，但 cache 目录仍可写入，未能确认写入限制生效：$cacheDir"
     }
-    Write-Host "已禁止 cache 目录写入。"
-    Write-Host "更新下载已被阻止。重定向数据保存在: $redirectRoot"
+    Write-Host "已限制 cache 目录写入（实验性：仅减少落盘缓存，不能保证阻止 MaaEnd 联网或节省流量）。"
+    Write-Host "缓存写入限制已生效；重定向数据保存在: $redirectRoot"
 }
 
 function Invoke-CacheUnblock {
@@ -626,7 +626,7 @@ function Invoke-CacheUnblock {
 
     # 3. 全部成功后清理 ACL 快照；清理失败只提示，不影响恢复结果。
     Remove-AclStateFile
-    Write-Host "已恢复下载功能。"
+    Write-Host "已恢复 cache 写入（缓存写入限制已解除）。"
 }
 
 try {

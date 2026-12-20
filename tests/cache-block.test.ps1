@@ -392,7 +392,8 @@ try {
 
         $r = Invoke-CacheScript -Action 'Block' -Root $root
         Assert-True ($r.ExitCode -eq 0) 'Block 退出码为 0'
-        Assert-Contains $r.Output '更新下载已被阻止' 'Block 输出包含成功提示'
+        Assert-Contains $r.Output '缓存写入限制已生效' 'Block 输出包含成功提示（诚实措辞，不宣称阻止下载）'
+        Assert-Contains $r.Output '不能保证阻止 MaaEnd 联网或节省流量' 'Block 输出明确能力边界'
         Assert-True (Test-Path -LiteralPath $statePath -PathType Leaf) 'Block 成功后写入 ACL 快照文件'
         $state = Read-StateFile $root
         Assert-True (Test-SameFullPath $state.cacheDir $cache) 'ACL 快照记录了当前 cache 目录'
@@ -409,7 +410,7 @@ try {
             Assert-True (Test-UserCanWrite $dst) "temp\$name 真实目录仍可写"
         }
         Assert-True (Test-HasUserWriteDeny $cache) 'Block 后 cache 目录存在当前用户的写入拒绝 ACE'
-        Assert-True (-not (Test-UserCanWrite $cache)) 'Block 后向 cache 目录写入探针失败（阻止生效）'
+        Assert-True (-not (Test-UserCanWrite $cache)) 'Block 后向 cache 目录写入探针失败（写入限制生效）'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $cache 'blocked-probe.txt'))) 'Block 后无残留写入探针'
 
         $deniedSddl = Get-Sddl $cache
@@ -534,7 +535,7 @@ try {
         $r = Invoke-CacheScript -Action 'Block' -Root $root
         Assert-True ($r.ExitCode -eq 0) '快照丢失后再次 Block 仍成功（幂等）'
         Assert-True (-not (Test-Path -LiteralPath (Get-StatePath $root))) '再次 Block 不会把已拒绝的 ACL 保存为原始快照'
-        Assert-True (-not (Test-UserCanWrite $cache)) '再次 Block 后阻止仍然生效'
+        Assert-True (-not (Test-UserCanWrite $cache)) '再次 Block 后写入限制仍然生效'
         $r = Invoke-CacheScript -Action 'Unblock' -Root $root
         Assert-True ($r.ExitCode -eq 0) '无快照且已被阻止时 Unblock 成功'
         Assert-Contains $r.Output '回退' '无快照时走回退恢复'

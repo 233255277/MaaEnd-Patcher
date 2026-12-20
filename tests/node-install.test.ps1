@@ -54,10 +54,58 @@ try {
     if (Test-Path -LiteralPath (Join-Path $global2 'node.exe')) { throw '非法版本失败后不应生成 node.exe' }
     Write-Output '[OK] node-install: invalid pinned version rejected cleanly'
 
-    # 3) 可选：使用本地缓存的官方包测试 Download/Auto（精简包）与 SHA-256 失败
+    # 2b) 伪造/被替换的内置 node.exe：显式 Bundled 必须由固定 SHA-256/签名/版本校验拒绝（不信任任意 -ToolRoot）
+    $fakeRoot = Join-Path $tmp 'fake-bundled'
+    $fakeTool = Join-Path $fakeRoot 'MaaEnd'
+    $fakeGlobal = Join-Path $fakeRoot 'global'
+    New-Item -ItemType Directory -Path (Join-Path $fakeTool 'runtime') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\where.exe') -Destination (Join-Path $fakeTool 'runtime\node.exe') -Force
+    $rFake = Invoke-Installer @('-ToolRoot', $fakeTool, '-Mode', 'Bundled', '-GlobalDir', $fakeGlobal, '-NoPathUpdate')
+    if ($rFake.ExitCode -eq 0) { throw '伪造 bundled node.exe 不应通过校验/安装' }
+    if ($rFake.Output -notmatch '校验失败') { throw "伪造 bundled node 错误信息不符：$($rFake.Output)" }
+    if ($rFake.Output -match 'powershell\.exe|所在位置|CategoryInfo') { throw '伪造 bundled 错误输出混入 PowerShell 调用栈' }
+    if (Test-Path -LiteralPath (Join-Path $fakeGlobal 'node.exe')) { throw '伪造 bundled 失败后不应生成全局 node.exe' }
+    Write-Output '[OK] node-install: tampered bundled node.exe rejected by official SHA-256/signature/version checks'
+
+    # 3) 用户 PATH 写入：使用测试注册表子键（不触碰真实 HKCU\Environment），验证 REG_EXPAND_SZ 与 %变量% 保留、带空格/中文目录、幂等
+    $testRegSubKey = 'Software\MaaEndPatcherNodeInstallTest-' + [guid]::NewGuid().ToString('N')
+    $realUserPathBeforeReg = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $testRegKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testRegSubKey)
+    try {
+        $testRegKey.SetValue('Path', '%TEMP%;C:\SentinelPath', [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    } finally { $testRegKey.Close() }
+    try {
+        $global3 = Join-Path $tmp 'global space 中文'
+        $r3 = Invoke-Installer @('-ToolRoot', $projectRoot, '-Mode', 'Bundled', '-GlobalDir', $global3, '-UserPathRegistryKey', $testRegSubKey)
+        if ($r3.ExitCode -ne 0) { throw "PATH 注册表测试安装失败（exit $($r3.ExitCode)）：$($r3.Output)" }
+        $readKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testRegSubKey)
+        try {
+            $kind = $readKey.GetValueKind('Path')
+            $value = [string]$readKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } finally { $readKey.Close() }
+        if ([string]$kind -ne 'ExpandString') { throw "用户 PATH 写入未保留 REG_EXPAND_SZ（实际 $kind）" }
+        if ($value.IndexOf('%TEMP%') -lt 0 -or $value.IndexOf('C:\SentinelPath') -lt 0) { throw "用户 PATH 写入破坏了原有 %变量% 或既有条目：$value" }
+        if ($value.IndexOf($global3, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { throw '用户 PATH 未追加新的全局目录' }
+        $r3b = Invoke-Installer @('-ToolRoot', $projectRoot, '-Mode', 'Bundled', '-GlobalDir', $global3, '-UserPathRegistryKey', $testRegSubKey)
+        if ($r3b.ExitCode -ne 0) { throw '重复全局安装失败' }
+        $readKey2 = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testRegSubKey)
+        try { $value2 = [string]$readKey2.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } finally { $readKey2.Close() }
+        $occurrences = ([regex]::Matches($value2, [regex]::Escape($global3), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        if ($occurrences -ne 1) { throw "重复安装不应重复追加 PATH 条目（出现 $occurrences 次）" }
+        if ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $realUserPathBeforeReg) { throw '测试意外修改了真实 HKCU 用户 PATH' }
+        Write-Output '[OK] node-install: user PATH registry writes preserve REG_EXPAND_SZ/%variables%, spaces/unicode dir, idempotent'
+    } finally {
+        try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testRegSubKey) } catch { }
+    }
+
+    # 4) 可选：使用本地缓存的官方包测试 Download/Auto（精简包/损坏内置修复）与 SHA-256 失败
     $cachedZip = $env:MAAEND_NODE_OFFICIAL_ZIP
     $cachedSha = $env:MAAEND_NODE_SHASUMS
-    if ($cachedZip -and $cachedSha -and (Test-Path -LiteralPath $cachedZip) -and (Test-Path -LiteralPath $cachedSha)) {
+    $envSet = ($cachedZip -or $cachedSha)
+    if ($envSet -and (-not $cachedZip -or -not $cachedSha -or -not (Test-Path -LiteralPath $cachedZip) -or -not (Test-Path -LiteralPath $cachedSha))) {
+        throw '已设置 MAAEND_NODE_OFFICIAL_ZIP/MAAEND_NODE_SHASUMS，但文件缺失或只设置了一个；拒绝静默 SKIP'
+    }
+    if ($cachedZip -and $cachedSha) {
         $badDir = Join-Path $tmp 'bad'
         $badGlobal = Join-Path $badDir 'global'
         $badTool = Join-Path $badDir 'tool'
@@ -86,6 +134,21 @@ try {
         if ($rLite.Output -notmatch '官方渠道下载并校验') { throw '精简包安装输出缺少官方校验说明' }
         if ($rLite.Output -match 'powershell\.exe|所在位置|CategoryInfo') { throw '精简包安装输出混入 PowerShell 调用栈' }
         Write-Output "[OK] node-install: lite package Auto -> official download-mode install ($vLite, local official zip verified)"
+
+        # 损坏的内置 node.exe：Auto 应改走官方下载修复（不再报“完整包内置 v版本未知”）
+        $brokenRoot = Join-Path $tmp 'broken'
+        $brokenTool = Join-Path $brokenRoot 'MaaEnd'
+        $brokenGlobal = Join-Path $brokenRoot 'global'
+        New-Item -ItemType Directory -Path (Join-Path $brokenTool 'runtime') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $brokenTool 'runtime\node.exe'), 'this is not a node binary')
+        $rBroken = Invoke-Installer @('-ToolRoot', $brokenTool, '-Mode', 'Auto', '-GlobalDir', $brokenGlobal, '-NoPathUpdate', '-ZipPath', $cachedZip, '-ShaSumsPath', $cachedSha)
+        if ($rBroken.ExitCode -ne 0) { throw "损坏内置 node 的 Auto 修复失败（exit $($rBroken.ExitCode)）：$($rBroken.Output)" }
+        $brokenRuntime = Join-Path $brokenTool 'runtime\node.exe'
+        if (-not (Test-Path -LiteralPath $brokenRuntime)) { throw '损坏内置修复后 runtime\node.exe 不存在' }
+        $vBroken = ([string](& $brokenRuntime --version 2>$null)).Trim()
+        if ($vBroken -ne $bundledVersion) { throw "损坏内置修复后版本不符：$vBroken != $bundledVersion" }
+        if ($rBroken.Output -notmatch '官方渠道下载并校验') { throw '损坏内置修复未走官方下载路径' }
+        Write-Output "[OK] node-install: broken bundled node -> Auto official repair ($vBroken)"
     } else {
         Write-Output '[SKIP] node-install: download-mode tests (set MAAEND_NODE_OFFICIAL_ZIP and MAAEND_NODE_SHASUMS to cached official files to run)'
     }

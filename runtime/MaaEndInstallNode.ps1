@@ -3,7 +3,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File runtime\MaaEndInstallNode.ps1 -ToolRoot <工具根> -Mode Auto
 #
 # 模式:
-#   Auto      runtime\node.exe 存在 -> Bundled；否则 -> Download
+#   Auto      runtime\node.exe 存在且可运行 -> Bundled；缺失或损坏 -> Download（修复/安装官方版本）
 #   Bundled   完整包：把内置 Node.js 复制到当前用户全局目录并加入用户 PATH
 #   Download  精简包：从 Node.js 官方站点 nodejs.org 下载固定版本 win-x64 zip，
 #             用官方 SHASUMS256.txt 校验 SHA-256、检查 Authenticode 签名与版本后，
@@ -13,8 +13,9 @@
 # - 只从 https://nodejs.org/dist/<固定版本>/ 下载，SHA-256 同时对比官方 SHASUMS256.txt
 #   与脚本内置固定值（v26.15.1），再检查数字签名和实际 --version；
 # - 只安装 node.exe（本工具仅需要 Node.js 运行时，不安装 npm/npx 或其它包）；
-# - 只修改当前用户 PATH（HKCU\Environment），不修改系统级 PATH、不需要管理员；
-# - -GlobalDir / -NoPathUpdate 仅用于测试或自定义位置，正常 GUI 使用默认值。
+# - 只修改当前用户 PATH（HKCU\Environment），保留原始注册表类型（REG_EXPAND_SZ/REG_SZ）与 %变量%，
+#   不修改系统级 PATH、不需要管理员；
+# - -GlobalDir / -NoPathUpdate / -UserPathRegistryKey / -ZipPath / -ShaSumsPath 仅用于测试或自定义位置，正常 GUI 使用默认值。
 param(
     [string]$ToolRoot = '',
     [ValidateSet('Auto', 'Bundled', 'Download')]
@@ -23,7 +24,8 @@ param(
     [string]$GlobalDir = '',
     [switch]$NoPathUpdate,
     [string]$ZipPath = '',
-    [string]$ShaSumsPath = ''
+    [string]$ShaSumsPath = '',
+    [string]$UserPathRegistryKey = 'Environment'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -31,6 +33,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $script:PinVersion = 'v26.15.1'
 $script:PinZipSha256 = 'd2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e'
+$script:PinNodeExeSha256 = 'b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e'
 
 function Get-NodeVersion {
     param([string]$Path)
@@ -49,26 +52,57 @@ function Get-NodeVersion {
     }
 }
 
+function Get-TrustedNodeInfo {
+    # 只有官方 v26.15.1 的 node.exe（固定 SHA-256 + Authenticode Valid + --version）才允许被全局安装。
+    # 这样即使 -ToolRoot 指向任意目录，Bundled 模式也不会把伪造/旧版/未签名 exe 写入用户 PATH。
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ Valid = $false; Reason = '文件不存在' } }
+    # 先比对固定 SHA-256，再执行/检查签名：损坏或被替换的 node.exe 不会被运行，
+    # 避免 Windows 对无效 exe 弹出“打开文件 - 安全警告”阻塞自动化/安装流程。
+    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+    if ($sha -ne $script:PinNodeExeSha256) { return @{ Valid = $false; Reason = 'SHA-256 与官方 v26.15.1 node.exe 不符' } }
+    $version = Get-NodeVersion $Path
+    if (-not $version) { return @{ Valid = $false; Reason = '无法运行或版本未知' } }
+    if ($version -cne $script:PinVersion) { return @{ Valid = $false; Reason = "版本不符（$version，期望 $($script:PinVersion)）" } }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid') { return @{ Valid = $false; Reason = "Authenticode 签名无效（$($signature.Status)）" } }
+    return @{ Valid = $true; Version = $version; Sha256 = $sha }
+}
+
 function Install-NodeExe {
     param([string]$Source, [string]$DestDir)
     if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
         throw "找不到 Node.js 可执行文件：$Source"
+    }
+    if (Test-Path -LiteralPath $DestDir -PathType Leaf) {
+        throw "安装目录不是文件夹：$DestDir（请先移走同名文件或改用其它安装位置）"
     }
     if (-not (Test-Path -LiteralPath $DestDir -PathType Container)) {
         New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
     }
     $dest = Join-Path $DestDir 'node.exe'
     $tmp = Join-Path $DestDir ("node.exe.tmp-" + [guid]::NewGuid().ToString('N'))
+    $backup = $null
+    if (Test-Path -LiteralPath $dest -PathType Leaf) {
+        $backup = Join-Path $DestDir ("node.exe.bak-" + [guid]::NewGuid().ToString('N'))
+        Copy-Item -LiteralPath $dest -Destination $backup -Force
+    }
     try {
         Copy-Item -LiteralPath $Source -Destination $tmp -Force
         Move-Item -LiteralPath $tmp -Destination $dest -Force
+        $version = Get-NodeVersion $dest
+        if (-not $version) { throw "安装后的 Node.js 无法运行：$dest" }
+        if ($backup -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue; $backup = $null }
+        return @{ Path = $dest; Version = $version }
     } catch {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        if ($backup -and (Test-Path -LiteralPath $backup)) {
+            try { Copy-Item -LiteralPath $backup -Destination $dest -Force } catch { }
+        }
         throw "写入 $dest 失败（可能 node.exe 正在运行或被占用）：$($_.Exception.Message)"
+    } finally {
+        if ($backup -and (Test-Path -LiteralPath $backup)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
     }
-    $version = Get-NodeVersion $dest
-    if (-not $version) { throw "安装后的 Node.js 无法运行：$dest" }
-    return @{ Path = $dest; Version = $version }
 }
 
 function Add-UserPathEntry {
@@ -81,7 +115,26 @@ function Add-UserPathEntry {
         $env:Path = (($currentProcess.TrimEnd(';')) + ';' + $normalized).TrimStart(';')
     }
     if ($NoPathUpdate) { return $false }
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    # 直接读写 HKCU 注册表并保留原始值类型，避免 [Environment]::SetEnvironmentVariable 把
+    # REG_EXPAND_SZ 退化为 REG_SZ（用户 PATH 中若有 %USERPROFILE% 等变量会被破坏）。
+    $regKeyPath = $UserPathRegistryKey.Trim().Trim('\')
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regKeyPath, $true)
+    $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    $userPath = ''
+    if ($key) {
+        try {
+            if (@($key.GetValueNames()) -contains 'Path') {
+                $valueKind = $key.GetValueKind('Path')
+                $userPath = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            } else {
+                $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            }
+        } finally { $key.Close() }
+    } else {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($regKeyPath)
+        if (-not $key) { throw "无法打开或创建用户环境注册表键：HKCU\$regKeyPath" }
+        $key.Close()
+    }
     $parts = @()
     if ($userPath) { $parts = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() }) }
     $exists = $false
@@ -94,7 +147,12 @@ function Add-UserPathEntry {
     }
     if (-not $exists) {
         $parts += $normalized
-        [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+        $newValue = ($parts -join ';')
+        $writeKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regKeyPath, $true)
+        if (-not $writeKey) { throw "无法打开用户环境注册表键：HKCU\$regKeyPath" }
+        try {
+            $writeKey.SetValue('Path', $newValue, $valueKind)
+        } finally { $writeKey.Close() }
         return $true
     }
     return $false
@@ -166,17 +224,30 @@ try {
     if (-not $GlobalDir) { $GlobalDir = Join-Path $env:LOCALAPPDATA 'Programs\nodejs' }
     $globalDirFull = [IO.Path]::GetFullPath($GlobalDir)
 
-    if ($NodeVersion.Trim() -ne $script:PinVersion) {
+    $NodeVersion = $NodeVersion.Trim()
+    if ($NodeVersion -cne $script:PinVersion) {
         throw "当前脚本固定校验 $($script:PinVersion)，不支持指定其它版本：$NodeVersion"
+    }
+    $regKeyPathCheck = $UserPathRegistryKey.Trim().Trim('\')
+    if (-not $regKeyPathCheck -or $regKeyPathCheck -match '(^|\\)\.\.(\\|$)' -or $regKeyPathCheck.StartsWith('\') -or $regKeyPathCheck.Contains(':')) {
+        throw "无效的用户 PATH 注册表键（应为 HKCU 下的相对键名）：$UserPathRegistryKey"
     }
     $resolvedMode = $Mode
     if ($resolvedMode -eq 'Auto') {
-        $resolvedMode = if (Test-Path -LiteralPath $bundledNode -PathType Leaf) { 'Bundled' } else { 'Download' }
+        # 内置 node 必须通过官方 SHA-256/签名/版本校验；损坏或被替换时走官方下载修复。
+        $bundledWorks = $false
+        if (Test-Path -LiteralPath $bundledNode -PathType Leaf) {
+            $trustedBundled = Get-TrustedNodeInfo $bundledNode
+            $bundledWorks = [bool]$trustedBundled.Valid
+        }
+        $resolvedMode = if ($bundledWorks) { 'Bundled' } else { 'Download' }
     }
 
     if ($resolvedMode -eq 'Bundled') {
-        $bundledVersion = Get-NodeVersion $bundledNode
-        if (-not $bundledVersion) { throw "找不到可运行的完整包内置 Node.js：$bundledNode" }
+        $trustedBundled = Get-TrustedNodeInfo $bundledNode
+        if (-not $trustedBundled.Valid) {
+            throw "完整包内置 Node.js 校验失败（$($trustedBundled.Reason)）：$bundledNode；请重新解压完整包，或改用官方下载修复。"
+        }
         $installed = Install-NodeExe -Source $bundledNode -DestDir $globalDirFull
         $pathAdded = Add-UserPathEntry -Dir $globalDirFull
         Write-Output "Node.js 全局安装完成：$($installed.Version)"
@@ -220,13 +291,9 @@ try {
     } finally {
         $archive.Dispose()
     }
-    $signature = Get-AuthenticodeSignature -LiteralPath $sourceNode
-    if ($signature.Status -ne 'Valid') {
-        throw "Node.js 官方 node.exe 数字签名校验失败（Status=$($signature.Status)），已中止安装。"
-    }
-    $downloadVersion = Get-NodeVersion $sourceNode
-    if ($downloadVersion -ne $NodeVersion) {
-        throw "下载的 Node.js 版本不符（期望 $NodeVersion，实际 $downloadVersion），已中止安装。"
+    $trustedDownload = Get-TrustedNodeInfo $sourceNode
+    if (-not $trustedDownload.Valid) {
+        throw "下载的 Node.js 官方文件校验失败（$($trustedDownload.Reason)），已中止安装。"
     }
 
     if (-not (Test-Path -LiteralPath $runtimeDir -PathType Container)) { New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null }

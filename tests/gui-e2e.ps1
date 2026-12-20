@@ -9,7 +9,7 @@
     操作真实控件（文本框 ValuePattern、复选框 TogglePattern、下拉框 SelectionItemPattern），
     点击“应用补丁”与“一键还原”，校验界面状态标签、真实文件与生成物，最后关闭并重启验证
      remembered lastRoot 与干净状态，同时验证同一 LOCALAPPDATA 的单实例提示。
-    一次运行依次执行 7 个真实 GUI 场景：
+    一次运行依次执行 8 个真实 GUI 场景：
       1) 主场景（release 根布局）：全量功能（版本调试版/快捷键/滑索/库存转移/任务链启动/等待 10）、
          应用→断言→一键还原→断言→关闭→重启记住目录且干净→单实例提示→再次关闭；
       2) 扩展场景 A / assets-config（F-02 回归 + N-01 混合配置）：assets/interface.json +
@@ -40,11 +40,19 @@
          CDK 显式授权（临时 LOCALAPPDATA settings 预置测试值 TEST-CDK-E2E；启动不自动读取/不回填、日志无明文；
          读取按钮先“否”不填、再“是”才填入；清除按钮先“否”不清、再“是”移除 settings CDK 键并清空输入、MXU 配置字节不变；
          清除后再读取提示未找到；不勾记住时输入不保存、刷新不清空、重启后为空）；
-         持久日志 logs\gui.log（存在、[yyyy-MM-dd HH:mm:ss]、含启动/操作日志、不含 CDK 明文/无 PowerShell 调用栈）；
+        持久日志 logs\gui.log（存在、[yyyy-MM-dd HH:mm:ss]、含启动/操作日志、不含 CDK 明文/无 PowerShell 调用栈）；
          事件驱动网络（启动日志“计费网络检测已启用事件触发…无周期轮询”、无“每 60 秒”/旧“自动阻止…已启用”日志）。
+      8) 扩展场景 G / lite（v0.3.1-lite 精简包真实启动 + Node 依赖 UI）：把 workspace 的
+         MaaEnd-Patcher-v0.3.1-lite.zip（SHA256 ED7C6D27…F271BCE，11 条目、无 runtime\node.exe）解压到临时工具目录；
+         真实启动 MaaEndPatcherGUI.exe（WinExe→launch-gui.vbs→隐藏 PowerShell GUI），处理须知；
+         断言 Node 标签“Node.js 运行时：未安装（精简包）”、按钮“一键安装 Node.js 依赖（官方下载）”、
+         无完整包标签/按钮、GUI/状态/持久日志/事件网络/CDK 默认值正常；点击安装按钮→确认框（nodejs.org/SHA-256/
+         约 30-40MB/工具 runtime 目录/当前用户全局目录/PATH/不需要管理员权限）→只点“否”，
+         断言无下载/无安装（工具 runtime 无 node.exe、临时 LOCALAPPDATA\Programs\nodejs 无 node.exe）、
+         真实 HKCU 用户 PATH 与真实用户 node 路径状态前后完全一致、真实用户 MaaEnd/MXU PID 集合不变；刷新后仍为精简包；关闭 GUI 正常。
     安全边界：用户真实 MaaEnd/MXU 可能在运行——本测试只读快照 fixture 外部的 MaaEnd*/MXU* PID 集合并断言全测试前后
     完全不变；绝不结束/重启外部进程；清理只按 fixture 路径+PID 精准清理并只断言 fixture 内无残留。绝不点击
-    Node.js 安装按钮（避免写真实用户 PATH）或缓存限制/恢复按钮（避免改真实 ACL）；CDK 仅用测试值。
+    完整包 Node.js 安装按钮（避免写真实用户 PATH；lite 场景仅点“否”取消）或缓存限制/恢复按钮（避免改真实 ACL）；CDK 仅用测试值。
     不读取、不启动、不修改真实 MaaEnd 安装目录；只清理本脚本启动的 GUI 进程、fixture dummy 与自己的临时目录。
     本文件必须保持 UTF-8 BOM（Windows PowerShell 5.1 读取中文字面量所需）。
 
@@ -66,6 +74,16 @@
 
 .PARAMETER RestoreTimeoutSec
     确认“一键还原”后等待完成提示+恢复的超时（秒）。
+
+.PARAMETER LiteZipPath
+    v0.3.0 精简包 zip（MaaEnd-Patcher-v0.3.1-lite.zip）路径；默认在项目根上一级与项目根下自动查找。
+    场景 G 会把它解压到临时工具目录并真实启动 MaaEndPatcherGUI.exe，只点 Node 安装确认框“否”，绝不安装/不写 PATH。
+
+.PARAMETER LiteZipSha256
+    覆盖 lite 场景期望的 ZIP SHA256（默认值见脚本内；用于预验证/新版本 zip 构建前后对齐，正式运行无需指定）。
+
+.PARAMETER SkipLite
+    跳过第 8 场景 G（lite 精简包启动/Node UI 取消）。仅用于排障/临时环境无 lite zip 时；默认完整运行 8 场景。
 
 .NOTES
     环境前提：
@@ -100,6 +118,9 @@
 [CmdletBinding()]
 param(
     [string]$ProjectRoot = '',
+    [string]$LiteZipPath = '',
+    [string]$LiteZipSha256 = '',
+    [switch]$SkipLite,
     [switch]$KeepTemp,
     [switch]$ForceProjectToolHome,
     [int]$StartupTimeoutSec = 25,
@@ -137,6 +158,7 @@ $script:ScenarioStats = New-Object System.Collections.ArrayList
 $script:LastScenarioApplyMs = 0
 $script:LastScenarioRestoreMs = 0
 $script:LastScenarioStartMs = 0
+$script:LastScenarioLiteStartupMs = 0
 $script:DummyRoots = New-Object System.Collections.ArrayList
 
 $script:TitleMain = 'MaaEnd 补丁管理工具'
@@ -528,6 +550,93 @@ function Open-GuiToMain {
         PermissionDump = $permDump
         PermissionSeen = ($permCount -gt 0)
         StartupMs      = [int]$sw.ElapsedMilliseconds
+    }
+}
+
+# 通过真实入口 MaaEndPatcherGUI.exe（WinExe → runtime\launch-gui.vbs → 隐藏 PowerShell GUI）启动精简包，
+# 通过“新出现的窗口 PID”发现 GUI 进程，再复用与 Open-GuiToMain 相同的须知/权限提示处理。
+# 仅把 launcher 与发现到的 GUI 进程（均为本次启动）加入清理列表；不触碰任何既有进程。
+function Open-GuiViaLauncher {
+    param([string]$LauncherPath, [int]$TimeoutMs = 60000)
+    $beforePids = @()
+    foreach ($line in ((Invoke-Driver -DriverArgs @('list')) -split "`r?`n")) {
+        if ($line -match '^TOP\|(\d+)\|') { $beforePids += [int]$Matches[1] }
+    }
+    $launcher = Start-Process -FilePath $LauncherPath -WorkingDirectory (Split-Path -Parent $LauncherPath) -PassThru
+    [void]$script:GuiProcs.Add($launcher)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $guiPid = 0
+    $discoveryTitle = ''
+    $errorPid = 0
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $list = Invoke-Driver -DriverArgs @('list')
+        foreach ($line in ($list -split "`r?`n")) {
+            if ($line -notmatch '^TOP\|(\d+)\|[^|]+\|[^|]+\|(.*)$') { continue }
+            $wpid = [int]$Matches[1]
+            $wt = $Matches[2]
+            if ($beforePids -contains $wpid) { continue }
+            if ($wt -eq '用户须知' -or $wt -eq '权限提示' -or $wt -eq $script:TitleMain) { $guiPid = $wpid; $discoveryTitle = $wt; break }
+            if ($wt -eq 'MaaEnd 补丁工具') { $errorPid = $wpid; break }
+        }
+        if ($guiPid -gt 0 -or $errorPid -gt 0) { break }
+        try { if ($launcher.HasExited -and $launcher.ExitCode -ne 0) { break } } catch { }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($guiPid -eq 0) {
+        if ($errorPid -gt 0) {
+            $errDump = Invoke-Driver -DriverArgs @('dump', 'MaaEnd 补丁工具') -GuiPid $errorPid -AllowFail
+            throw ("通过 MaaEndPatcherGUI.exe 启动失败：出现启动器错误框`n{0}" -f $errDump)
+        }
+        $ls = Invoke-Driver -DriverArgs @('list')
+        throw ("通过 MaaEndPatcherGUI.exe 启动精简包 GUI 超时（{0} ms 内未发现新的用户须知/权限提示/主窗体；launcherExited={1}）`n当前窗口：`n{2}" -f $TimeoutMs, $launcher.HasExited, $ls)
+    }
+    $guiProc = Get-Process -Id $guiPid -ErrorAction Stop
+    [void]$script:GuiProcs.Add($guiProc)
+    [void]$script:TrackedPids.Add($guiPid)
+    $script:CurrentPid = $guiPid
+    Write-Info ("已通过 MaaEndPatcherGUI.exe 启动精简包 GUI：launcher pid={0}，发现 GUI 进程 pid={1}（首个窗口：{2}）" -f $launcher.Id, $guiPid, $discoveryTitle)
+
+    $noticeDump = ''
+    $permDump = ''
+    $mainSeen = $false
+    $permCount = 0
+    $dialogDeadline = $TimeoutMs + 20000
+    while ($sw.ElapsedMilliseconds -lt $dialogDeadline) {
+        if ($guiProc.HasExited) { throw ("精简包 GUI 进程提前退出：pid={0} exit={1}" -f $guiPid, $guiProc.ExitCode) }
+        $perm = Invoke-Driver -DriverArgs @('dump', '权限提示') -GuiPid $guiPid -AllowFail
+        if (($script:LastDriverExit -eq 0) -and $perm.StartsWith("WINDOW|$guiPid|") -and $perm.Contains('当前不是以 Windows 管理员身份运行')) {
+            $permDump = $perm
+            $permCount++
+            Write-Info '检测到“权限提示”，记录内容并点击确定'
+            Invoke-Driver -DriverArgs @('click', '权限提示', '确定') -GuiPid $guiPid | Out-Null
+            Start-Sleep -Milliseconds 350
+            continue
+        }
+        $notice = Invoke-Driver -DriverArgs @('dump', '用户须知') -GuiPid $guiPid -AllowFail
+        if (($script:LastDriverExit -eq 0) -and $notice.StartsWith("WINDOW|$guiPid|") -and $notice.Contains('用户须知：')) {
+            $noticeDump = $notice
+            Write-Info '检测到“用户须知”，记录内容并点击确定'
+            Invoke-Driver -DriverArgs @('click', '用户须知', '确定') -GuiPid $guiPid | Out-Null
+            Start-Sleep -Milliseconds 400
+            continue
+        }
+        $main = Invoke-Driver -DriverArgs @('dump', $script:TitleMain) -GuiPid $guiPid -AllowFail
+        if (($script:LastDriverExit -eq 0) -and $main.StartsWith("WINDOW|$guiPid|") -and $main.Contains('MaaEnd 目录：')) {
+            $script:LastDump = $main
+            $mainSeen = $true
+            break
+        }
+        Start-Sleep -Milliseconds 180
+    }
+    if (-not $mainSeen) { throw ("等待精简包 GUI 主窗体出现超时（pid={0}）" -f $guiPid) }
+    return [pscustomobject]@{
+        Proc           = $guiProc
+        NoticeDump     = $noticeDump
+        PermissionDump = $permDump
+        PermissionSeen = ($permCount -gt 0)
+        StartupMs      = [int]$sw.ElapsedMilliseconds
+        LauncherPid    = [int]$launcher.Id
+        GuiPid         = $guiPid
     }
 }
 function Close-GuiMain {
@@ -2193,6 +2302,196 @@ function Invoke-V030UiScenario {
     Write-Info ("v0.3.0 UI/CDK/日志场景完成：本场景耗时 {0:0.0}s" -f $swScenario.Elapsed.TotalSeconds)
 }
 
+# 扩展场景 G：v0.3.1-lite 精简包（无 runtime\node.exe）真实启动 + Node 依赖 UI。
+# 仅解压到临时工具目录，通过真实入口 MaaEndPatcherGUI.exe 启动；只点 Node 安装确认框“否”，绝不点“是”、
+# 不运行 MaaEndInstallNode.ps1、不写真实用户 PATH/目录；测试前后快照 HKCU 用户 PATH 与真实用户 node 路径状态。
+function Invoke-LitePackageScenario {
+    Write-Step '扩展场景 G：v0.3.1-lite 精简包真实启动 + Node 依赖 UI（确认框→否，不安装/不写 PATH）'
+    $base = Join-Path $script:TempBase 'lite'
+    $root = Join-Path $base 'fixture\MaaEnd'
+    $local = Join-Path $base 'local'
+    $liteTool = Join-Path $base 'tool'
+    $script:Root = $root
+    $script:LocalAppData = $local
+    # 真实用户环境只读快照（此时 LOCALAPPDATA 仍是真实值；绝不写入）
+    $realLocal = [Environment]::GetEnvironmentVariable('LOCALAPPDATA', 'Process')
+    $userPathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $realUserNode = Join-Path $realLocal 'Programs\nodejs\node.exe'
+    $realUserNodeBefore = if (Test-Path -LiteralPath $realUserNode -PathType Leaf) {
+        (Get-Item -LiteralPath $realUserNode).Length.ToString() + '|' + (Get-FileHash -LiteralPath $realUserNode -Algorithm SHA256).Hash
+    } else { 'absent' }
+    $externalBefore = @(Get-ExternalMaaEndProcesses)
+
+    $zipCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($LiteZipPath)) { $zipCandidates += $LiteZipPath }
+    $zipCandidates += @(
+        (Join-Path (Split-Path -Parent $script:ProjectRoot) 'MaaEnd-Patcher-v0.3.1-lite.zip'),
+        (Join-Path $script:ProjectRoot 'MaaEnd-Patcher-v0.3.1-lite.zip')
+    )
+    $zipPath = @($zipCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })[0]
+    if (-not $zipPath) { throw ("找不到 v0.3.1-lite zip（尝试：{0}）；可用 -LiteZipPath 指定" -f ($zipCandidates -join '; ')) }
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+    $expectedZipHash = if (-not [string]::IsNullOrWhiteSpace($LiteZipSha256)) { $LiteZipSha256.Trim().ToUpperInvariant() } else { '44E12DBACE93F2499EC99436E31A62AD9637ED1A3F16372BF715AB55C729BCCE' }
+    Assert-Equal $zipHash $expectedZipHash ('lite 场景：精简包 ZIP SHA256 = 期望值 [{0}]' -f $expectedZipHash)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipObj = [IO.Compression.ZipFile]::OpenRead($zipPath)
+    try { $entryNames = @($zipObj.Entries | ForEach-Object { ($_.FullName -replace '/', '\') } | Sort-Object) } finally { $zipObj.Dispose() }
+    $expectedEntries = @(
+        'maaend-check-update.js', 'maaend-patcher.js', 'MaaEndPatcherGUI.exe', 'MaaEnd-Patcher-LICENSE.txt',
+        'runtime\launch-gui.vbs', 'runtime\LICENSE', 'runtime\MaaEndCacheBlock.ps1', 'runtime\MaaEndInstallNode.ps1',
+        'runtime\MaaEndPatcherGUI.dat', 'runtime\README.txt', '使用说明.txt'
+    ) | Sort-Object
+    Assert-Equal $entryNames.Count 11 'lite 场景：ZIP 条目数 = 11'
+    Assert-SequenceEqual -Actual $entryNames -Expected $expectedEntries -Message 'lite 场景：ZIP 条目恰为 11 个精简包文件'
+    Assert-True (@($entryNames | Where-Object { $_ -match '(^|[\\/])node\.exe$' }).Count -eq 0) 'lite 场景：ZIP 不含任何 node.exe（无 runtime\node.exe）'
+    Assert-True (($entryNames -contains 'runtime\MaaEndPatcherGUI.dat') -and ($entryNames -contains 'MaaEndPatcherGUI.exe') -and ($entryNames -contains 'runtime\MaaEndInstallNode.ps1')) 'lite 场景：ZIP 含 GUI dat / launcher exe / Node 安装脚本'
+
+    New-Item -ItemType Directory -Path (Join-Path $base 'fixture'), $local -Force | Out-Null
+    if (Test-Path -LiteralPath $liteTool) { Remove-Item -LiteralPath $liteTool -Recurse -Force }
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $liteTool -Force
+    Build-Fixture -Root $root -LocalDir $local
+    $env:LOCALAPPDATA = $local
+    $env:MAAEND_PATCHER_TOOL_HOME = $liteTool
+    Remove-Item Env:MAAEND_PATCHER_HOME -ErrorAction SilentlyContinue
+    $swScenario = [System.Diagnostics.Stopwatch]::StartNew()
+    $liteFiles = @(Get-ChildItem -LiteralPath $liteTool -Recurse -File | ForEach-Object { $_.FullName.Substring($liteTool.Length).TrimStart('\') } | Sort-Object)
+    Assert-Equal $liteFiles.Count 11 'lite 场景：解压到临时工具目录得到 11 个文件'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $liteTool 'runtime\node.exe'))) 'lite 场景：解压后的临时工具目录确无 runtime\node.exe'
+    $liteLauncher = Join-Path $liteTool 'MaaEndPatcherGUI.exe'
+    $liteGuiDat = Join-Path $liteTool 'runtime\MaaEndPatcherGUI.dat'
+    Assert-True (Test-Path -LiteralPath $liteLauncher -PathType Leaf) 'lite 场景：临时工具目录含真实入口 MaaEndPatcherGUI.exe'
+    $projectGuiHash = (Get-FileHash -LiteralPath (Join-Path $script:ProjectRoot 'runtime\MaaEndPatcherGUI.dat') -Algorithm SHA256).Hash
+    Assert-Equal ((Get-FileHash -LiteralPath $liteGuiDat -Algorithm SHA256).Hash) $projectGuiHash 'lite 场景：lite 包 GUI dat 与项目最终 GUI 字节一致'
+    Assert-True (Test-Path -LiteralPath (Join-Path $liteTool 'runtime\MaaEndInstallNode.ps1') -PathType Leaf) 'lite 场景：lite 包含 runtime\MaaEndInstallNode.ps1（仅确认未执行）'
+    $origFiles = @(Get-FixtureFiles -Root $root -ExcludeCache)
+    $snap = Get-CanonicalSnapshot -Root $root -RelativePaths $script:CanonicalJsonFiles
+    $guiLogPath = Join-Path $local 'MaaEndPatcher\logs\gui.log'
+    $origZipline = Join-Path $root 'tasks\setting\Zipline.json'
+    $ziplineHash = (Get-FileHash -LiteralPath $origZipline -Algorithm SHA256).Hash
+
+    $start = Open-GuiViaLauncher -LauncherPath $liteLauncher -TimeoutMs 60000
+    $guiPid = $start.Proc.Id
+    Write-Info ("lite 场景：真实 MaaEndPatcherGUI.exe 启动完成（launcher pid={0} → GUI pid={1}；launcher→主窗体+须知确认 {2} ms）" -f $start.LauncherPid, $guiPid, $start.StartupMs)
+    Assert-True ($null -ne $start.NoticeDump -and $start.NoticeDump.Length -gt 0) 'lite 场景：通过真实 MaaEndPatcherGUI.exe 正常启动并出现“用户须知”（已点击确定）'
+    Assert-Contains $start.NoticeDump '用户须知：' 'lite 场景：用户须知正文已加载'
+    Assert-True (-not $start.NoticeDump.Contains('找不到启动组件')) 'lite 场景：无启动组件缺失提示'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('版本：v3.6.0-beta.3', '补丁状态：尚未应用', 'Node.js 运行时：未安装（精简包）', '日志文件：') -TimeoutMs 12000 -Message 'lite 场景初始状态加载'
+    $state = Get-MainState -GuiPid $guiPid
+    Update-StatusLabels -Dump $dump
+    Assert-StatusLabels -Expected $script:InitialExpected -Phase 'lite 初始'
+    Assert-CleanUiState -StateText $state -Phase 'lite 初始'
+    Assert-True ($dump.Contains('Node.js 运行时：未安装（精简包）')) 'lite 场景：Node.js 运行时标签 = Node.js 运行时：未安装（精简包）'
+    Assert-True (-not $dump.Contains('Node.js 运行时：完整包内置')) 'lite 场景：不显示完整包内置标签'
+    Assert-True ($state.Contains('STATE|Button|一键安装 Node.js 依赖（官方下载）||enabled=True')) 'lite 场景：Node 按钮 = 一键安装 Node.js 依赖（官方下载）'
+    Assert-True (-not $state.Contains('STATE|Button|全局安装 Node.js（使用内置版本）|')) 'lite 场景：无完整包“全局安装 Node.js（使用内置版本）”按钮'
+    Assert-True (-not $dump.Contains('错误：')) 'lite 场景：启动日志无“错误：”记录'
+
+    # lite 也能读状态 / 写持久日志 / 事件网络 / CDK 空 / 默认值
+    Assert-True (Test-Path -LiteralPath $guiLogPath -PathType Leaf) 'lite 场景：精简包也能写持久日志（临时 LOCALAPPDATA\MaaEndPatcher\logs\gui.log）'
+    $uiLog = Get-DumpLogText -Dump $dump -TailLines 500
+    $persisted = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-Contains $uiLog ('日志文件：' + $guiLogPath) 'lite 场景：启动日志（界面）含“日志文件：<临时 LOCALAPPDATA 路径>”'
+    Assert-Contains $persisted ('日志文件：' + $guiLogPath) 'lite 场景：持久日志含“日志文件：<路径>”'
+    Assert-True ([regex]::IsMatch($persisted, '\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] ')) 'lite 场景：持久日志含 [yyyy-MM-dd HH:mm:ss] 时间戳'
+    Assert-Contains $uiLog 'MaaEnd 补丁管理工具已启动。' 'lite 场景：启动日志记录已启动'
+    Assert-Contains $uiLog '计费网络检测已启用事件触发' 'lite 场景：事件网络启动日志正常'
+    Assert-Contains $uiLog '无周期轮询' 'lite 场景：无周期轮询日志正常'
+    if ($uiLog -match 'Node\.js') {
+        Assert-True (($uiLog.Contains('未安装')) -or ($uiLog.Contains('一键安装'))) 'lite 场景：启动日志中的 Node 提示与精简包一致（如有）'
+    } else {
+        Write-Info 'lite 场景：启动日志未单独输出 Node 未安装文案（仅 UI 标签/按钮显示，属当前 GUI 现状）'
+    }
+    Assert-True ($state.Contains('STATE|Edit||enabled=True')) 'lite 场景：CDK 输入框为空'
+    Assert-True ((-not $state.Contains('TEST-CDK')) -and (-not $uiLog.Contains('TEST-CDK')) -and (-not $persisted.Contains('TEST-CDK'))) 'lite 场景：CDK 输入框与日志均无测试/预置 CDK 值'
+    Assert-True ((-not $uiLog.Contains('已从 MXU 配置读取并解密')) -and (-not $uiLog.Contains('自动填入')) -and (-not $uiLog.Contains('已载入本工具保存的 CDK'))) 'lite 场景：CDK 无自动读取/自动填入日志'
+    $settingsInitial = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+    $settingPropsInitial = @($settingsInitial.PSObject.Properties | ForEach-Object { $_.Name })
+    Assert-True (($settingPropsInitial -notcontains 'mirrorChyanCdkEncrypted') -and ($settingPropsInitial -notcontains 'mirrorChyanCdkProject')) 'lite 场景：临时 settings 无任何 CDK 键'
+    $comboItems = Invoke-Driver -DriverArgs @('combo-items', $script:TitleMain) -GuiPid $guiPid
+    Assert-Contains $comboItems 'COMBO_ITEMS|公测版|正式版 / 公测版 / 调试版 / 不修改（保持原版本）' 'lite 场景：版本下拉仍为 v0.3.0 的 4 项'
+    Assert-Contains $comboItems 'COMBO_ITEMS|正式版|正式版 / 公测版' 'lite 场景：更新频道仍为 2 项（默认正式版）'
+    Assert-True ((-not $uiLog.Contains('每 60 秒')) -and (-not $uiLog.Contains('自动阻止计费网络下载已启用'))) 'lite 场景：无旧 60 秒周期/旧自动阻止日志'
+    Assert-True ((-not $uiLog.Contains('powershell.exe')) -and (-not $uiLog.Contains('所在位置')) -and (-not $uiLog.Contains('CategoryInfo'))) 'lite 场景：界面日志无 PowerShell 调用栈'
+    Assert-True ((-not $persisted.Contains('powershell.exe')) -and (-not $persisted.Contains('所在位置')) -and (-not $persisted.Contains('CategoryInfo'))) 'lite 场景：持久日志无 PowerShell 调用栈'
+
+    # 点击 Node 安装按钮 → 确认框 → 点“否”（绝不点“是”）
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '一键安装 Node.js 依赖（官方下载）') -GuiPid $guiPid
+    Write-Info ("node install click: {0}" -f $r)
+    Assert-Contains $r 'CLICKED|一键安装 Node.js 依赖（官方下载）' 'lite 场景：点击“一键安装 Node.js 依赖（官方下载）”（仅打开确认框）'
+    $nodeConfirm = Wait-DialogDump -Title '一键安装 Node.js 依赖（官方下载）' -GuiPid $guiPid -Needle 'nodejs.org' -TimeoutMs 8000
+    Assert-Contains $nodeConfirm 'nodejs.org' 'lite Node 确认框：含官方下载源 nodejs.org'
+    Assert-Contains $nodeConfirm 'SHA-256' 'lite Node 确认框：含 SHA-256 校验说明'
+    Assert-Contains $nodeConfirm '约 30-40MB' 'lite Node 确认框：含下载体积约 30-40MB'
+    Assert-Contains $nodeConfirm '工具 runtime 目录' 'lite Node 确认框：说明安装到本工具 runtime 目录'
+    Assert-Contains $nodeConfirm '当前用户全局目录' 'lite Node 确认框：说明安装到当前用户全局目录'
+    Assert-Contains $nodeConfirm '%LOCALAPPDATA%\Programs\nodejs' 'lite Node 确认框：含 %LOCALAPPDATA%\Programs\nodejs 路径'
+    Assert-Contains $nodeConfirm 'PATH' 'lite Node 确认框：含当前用户 PATH 说明'
+    Assert-Contains $nodeConfirm '不需要管理员权限' 'lite Node 确认框：说明不需要管理员权限'
+    Assert-True ($nodeConfirm.Contains('是(&Y)') -and $nodeConfirm.Contains('否(&N)')) 'lite Node 确认框：提供 是(&Y)/否(&N)'
+    $r = Invoke-Driver -DriverArgs @('click', '一键安装 Node.js 依赖（官方下载）', '否(&N)') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|否(&N)' 'lite 场景：Node 安装确认框点“否(&N)”（绝不点“是”）'
+    $gone = Invoke-Driver -DriverArgs @('wait-gone', '一键安装 Node.js 依赖（官方下载）', '5000') -GuiPid $guiPid
+    Assert-Contains $gone 'GONE|一键安装 Node.js 依赖（官方下载）' 'lite 场景：Node 安装确认框关闭'
+    $dump = Wait-MainDump -GuiPid $guiPid -Needles @('用户取消 Node.js 运行时安装。') -TimeoutMs 6000 -Message 'lite 场景：取消安装后的日志'
+    $state = Wait-MainState -GuiPid $guiPid -Needles @('STATE|Button|一键安装 Node.js 依赖（官方下载）||enabled=True', 'STATE|Button|应用补丁||enabled=True') -TimeoutMs 8000 -Message 'lite 场景：取消安装后按钮恢复可用'
+    $uiLog = Get-DumpLogText -Dump $dump -TailLines 500
+    $persisted = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-Contains $uiLog '用户取消 Node.js 运行时安装。' 'lite 场景：界面日志记录用户取消 Node.js 运行时安装'
+    Assert-Contains $persisted '用户取消 Node.js 运行时安装。' 'lite 场景：持久日志同样记录取消安装'
+    Assert-True ((-not $uiLog.Contains('正在安装 Node.js 运行时')) -and (-not $persisted.Contains('正在安装 Node.js 运行时'))) 'lite 场景：未开始安装（无“正在安装 Node.js 运行时”日志）'
+    Assert-True (@($persisted -split "`r?`n" | Where-Object { $_ -match 'Node\.js 运行时安装(完成|失败)' }).Count -eq 0) 'lite 场景：无安装完成/失败记录'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $liteTool 'runtime\node.exe'))) 'lite 场景：取消后临时工具目录 runtime 仍无 node.exe（未下载/未安装）'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $local 'Programs\nodejs\node.exe'))) 'lite 场景：取消后临时 LOCALAPPDATA\Programs\nodejs 无 node.exe'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $local 'Programs\nodejs'))) 'lite 场景：取消后未创建临时 LOCALAPPDATA\Programs\nodejs 目录'
+    $liteFilesAfter = @(Get-ChildItem -LiteralPath $liteTool -Recurse -File | ForEach-Object { $_.FullName.Substring($liteTool.Length).TrimStart('\') } | Sort-Object)
+    Assert-SequenceEqual -Actual $liteFilesAfter -Expected $liteFiles -Message 'lite 场景：取消后工具目录文件清单仍为原 11 个（无下载/安装产物）'
+    Assert-True ($state.Contains('STATE|Button|一键安装 Node.js 依赖（官方下载）||enabled=True')) 'lite 场景：取消后 Node 按钮仍为“一键安装 Node.js 依赖（官方下载）”'
+    Assert-True ($state.Contains('STATE|Edit||enabled=True')) 'lite 场景：取消后 CDK 输入框仍为空'
+
+    # 真实用户 PATH / 真实用户 node 路径只读快照核对（绝不写入）
+    $userPathAfter = [Environment]::GetEnvironmentVariable('Path', 'User')
+    Assert-Equal ([string]$userPathAfter) ([string]$userPathBefore) 'lite 场景：真实用户 HKCU PATH 与测试前完全一致（未写 PATH）'
+    $realUserNodeAfter = if (Test-Path -LiteralPath $realUserNode -PathType Leaf) {
+        (Get-Item -LiteralPath $realUserNode).Length.ToString() + '|' + (Get-FileHash -LiteralPath $realUserNode -Algorithm SHA256).Hash
+    } else { 'absent' }
+    Assert-Equal $realUserNodeAfter $realUserNodeBefore 'lite 场景：真实用户目录 Programs\nodejs\node.exe 状态与测试前完全一致（未真实安装）'
+
+    # 刷新状态仍显示精简包（Node 检测只读，不会触发安装/下载）
+    $r = Invoke-Driver -DriverArgs @('click', $script:TitleMain, '刷新状态') -GuiPid $guiPid
+    Assert-Contains $r 'CLICKED|刷新状态' 'lite 场景：点击“刷新状态”'
+    Start-Sleep -Milliseconds 700
+    $dump = Get-MainDump -GuiPid $guiPid
+    $state = Get-MainState -GuiPid $guiPid
+    Assert-True ($dump.Contains('Node.js 运行时：未安装（精简包）')) 'lite 场景：刷新后仍显示 Node.js 运行时：未安装（精简包）'
+    Assert-True ($state.Contains('STATE|Button|一键安装 Node.js 依赖（官方下载）||enabled=True')) 'lite 场景：刷新后 Node 按钮仍为“一键安装 Node.js 依赖（官方下载）”'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $liteTool 'runtime\node.exe'))) 'lite 场景：刷新后仍未下载/安装 node.exe'
+    Assert-True ((-not (Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8).Contains('正在安装 Node.js 运行时'))) 'lite 场景：刷新后持久日志仍无安装开始记录'
+
+    # 关闭与最终核对
+    Close-GuiMain -Proc $start.Proc
+    Assert-True ($start.Proc.HasExited) 'lite 场景：精简包 GUI 正常退出'
+    $afterClose = Invoke-Driver -DriverArgs @('list') -GuiPid $guiPid
+    Assert-True ([string]::IsNullOrWhiteSpace($afterClose)) 'lite 场景：关闭后该 PID 无残留顶层窗口'
+    $settings = Read-JsonFile (Join-Path $local 'MaaEndPatcher\settings.json')
+    Assert-Equal ([string]$settings.lastRoot) $root 'lite 场景：退出后 lastRoot = 临时 fixture 目录'
+    $persistedEnd = Get-Content -LiteralPath $guiLogPath -Raw -Encoding UTF8
+    Assert-Contains $persistedEnd '用户取消 Node.js 运行时安装。' 'lite 场景：退出后持久日志保留取消安装记录'
+    Assert-True ((-not $persistedEnd.Contains('powershell.exe')) -and (-not $persistedEnd.Contains('所在位置')) -and (-not $persistedEnd.Contains('CategoryInfo'))) 'lite 场景：退出后持久日志仍无 PowerShell 调用栈'
+    Assert-SequenceEqual -Actual @(Get-FixtureFiles -Root $root -ExcludeCache) -Expected $origFiles -Message 'lite 场景：fixture 11 文件未被改动'
+    Assert-JsonSnapshot -Root $root -Snapshot $snap -Phase 'lite 场景退出后' -What '9 个严格 JSON 仍与初始快照一致'
+    Assert-RawFileHash -Path $origZipline -ExpectedHash $ziplineHash -Message 'lite 场景：Zipline.json 原字节未被改动'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $local 'Programs\nodejs\node.exe'))) 'lite 场景：退出后临时 LOCALAPPDATA 仍无 node.exe'
+    $userPathEnd = [Environment]::GetEnvironmentVariable('Path', 'User')
+    Assert-Equal ([string]$userPathEnd) ([string]$userPathBefore) 'lite 场景：退出后真实用户 HKCU PATH 仍与测试前完全一致'
+    $externalAfter = @(Get-ExternalMaaEndProcesses)
+    Assert-SequenceEqual -Actual $externalAfter -Expected $externalBefore -Message 'lite 场景：fixture 外部同名 MaaEnd/MXU PID 集合与场景开始前完全一致（真实进程未触碰）'
+    $script:LastScenarioApplyMs = 0
+    $script:LastScenarioRestoreMs = 0
+    $script:LastScenarioStartMs = 0
+    $script:LastScenarioLiteStartupMs = $start.StartupMs
+    Write-Info ("lite 场景完成：本场景耗时 {0:0.0}s（MaaEndPatcherGUI.exe → 主窗体+须知确认 {1} ms）" -f $swScenario.Elapsed.TotalSeconds, $start.StartupMs)
+}
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -2518,6 +2817,16 @@ try {
     Invoke-V030UiScenario
     [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'v030-ui-cdk-log(新UI/CDK授权/持久日志/事件网络)'; Assertions = ($script:PassCount - $beforeV030Ui); Seconds = [math]::Round($swV030UiScenario.Elapsed.TotalSeconds, 1); ApplyMs = 0; RestoreMs = 0; StartMs = 0 })
 
+    # ---- 扩展场景 G：v0.3.1-lite 精简包真实启动 + Node 依赖 UI（只点确认框“否”，绝不安装/不写 PATH） ----
+    if (-not $SkipLite) {
+        $beforeLite = $script:PassCount
+        $swLiteScenario = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-LitePackageScenario
+        [void]$script:ScenarioStats.Add([pscustomobject]@{ Name = 'lite(v0.3.1-lite 启动/Node UI 仅取消)'; Assertions = ($script:PassCount - $beforeLite); Seconds = [math]::Round($swLiteScenario.Elapsed.TotalSeconds, 1); ApplyMs = 0; RestoreMs = 0; StartMs = 0; LiteMs = $script:LastScenarioLiteStartupMs })
+    } else {
+        Write-Info '已按 -SkipLite 跳过第 8 场景 G（lite 精简包启动/Node UI 取消）'
+    }
+
     # 全测试前后 fixture 外部的同名 MaaEnd/MXU 进程 PID 集合必须完全一致（真实安装/真实运行中进程绝不被触碰）。
     $externalAfter = @(Get-ExternalMaaEndProcesses)
     Assert-SequenceEqual -Actual $externalAfter -Expected $script:ExternalMaaEndBefore -Message '全测试前后 fixture 外部同名 MaaEnd/MXU 进程 PID 集合完全不变（未触碰真实运行/安装）'
@@ -2527,6 +2836,7 @@ try {
     foreach ($stat in $script:ScenarioStats) {
         $extra = ''
         if ($stat.StartMs -gt 0) { $extra = (' | 启动 {0}ms' -f $stat.StartMs) }
+        if ($stat.LiteMs -gt 0) { $extra += (' | lite启动 {0}ms' -f $stat.LiteMs) }
         Write-Host ("[SUMMARY] {0} | {1} 项断言 | {2:0.0}s | 应用 {3}ms | 还原 {4}ms{5}" -f $stat.Name, $stat.Assertions, $stat.Seconds, $stat.ApplyMs, $stat.RestoreMs, $extra)
     }
     Write-Host ("[OK] 真实 GUI 端到端回归通过：{0} 项断言 | {1} 个场景 | 总耗时 {2:0.0}s | 工具目录模式 {3}" -f $script:PassCount, $script:ScenarioStats.Count, $totalSec, $script:ToolHomeMode)

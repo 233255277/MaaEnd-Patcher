@@ -16,6 +16,7 @@ echo Please re-extract the complete release package.
 exit /b 1
 
 :run
+rem Cache ACL/junction isolated tests (tests\cache-block.test.ps1, 217 assertions) are invoked at the end of tests\gui-settings.test.ps1.
 echo === Running patcher tests ===
 "%NODE_EXE%" "tests\patcher.test.js"
 if errorlevel 1 exit /b 1

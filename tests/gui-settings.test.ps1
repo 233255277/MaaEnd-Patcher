@@ -196,8 +196,32 @@ foreach ($needle in @('一键安装 Node.js 依赖（官方下载）', '不会�
 }
 if ($guiText.IndexOf('找不到内置 Node.js') -ge 0) { throw 'Old no-Node message text is still present' }
 if (([regex]::Matches($guiText, 'Update-NodeRuntimeUi')).Count -lt 4) { throw 'Update-NodeRuntimeUi must be called at startup, refresh and after install' }
+# v0.3.1：真实 launcher 用 & ([ScriptBlock]::Create(...)) 执行脚本，顶层局部变量不在 script 作用域；
+# 凡函数里用 $script: 访问的控件/状态必须在顶层显式写入 $script:（否则真实入口下永远为 null）。
+if ($guiText.IndexOf('$script:lblNodeRuntime = $lblNodeRuntime') -lt 0) { throw 'Node runtime label must be assigned to $script:lblNodeRuntime (real launcher ScriptBlock scope)' }
+if ($guiText.IndexOf('$script:btnNodeInstall = $btnNodeInstall') -lt 0) { throw 'Node install button must be assigned to $script:btnNodeInstall (real launcher ScriptBlock scope)' }
+if ($guiText.IndexOf('$script:toolTipNode.SetToolTip($script:btnNodeInstall') -lt 0) { throw 'Node tooltip must bind to the script-scoped install button' }
+$updateNodeUiFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-NodeRuntimeUi' }, $true)
+if (-not $updateNodeUiFn) { throw 'Missing Update-NodeRuntimeUi' }
+$updateNodeUiText = $updateNodeUiFn.Extent.Text
+foreach ($needle in @('$script:lblNodeRuntime', '$script:btnNodeInstall', '$script:toolTipNode')) {
+    if ($updateNodeUiText.IndexOf($needle) -lt 0) { throw "Update-NodeRuntimeUi must use the script-scoped node UI variable: $needle" }
+}
+# 全文件使用-赋值平衡审计：凡以 $script:name 引用的变量，必须存在 $script:name = 赋值（真实 launcher 中顶层未加 $script: 的局部变量不会被函数里的 $script: 看到）。
+$scriptRefs = [regex]::Matches($guiText, '\$script:([A-Za-z_][A-Za-z0-9_]*)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+$missingScriptAssignments = @()
+foreach ($scriptVar in $scriptRefs) {
+    if ($guiText -notmatch ('\$script:' + [regex]::Escape($scriptVar) + '\s*=')) { $missingScriptAssignments += $scriptVar }
+}
+if ($missingScriptAssignments.Count -gt 0) { throw "SCRIPT-SCOPE AUDIT failed; referenced via `$script: but never assigned: $($missingScriptAssignments -join ', ')" }
+if ($scriptRefs.Count -lt 20) { throw "SCRIPT-SCOPE AUDIT: expected at least 20 script-scoped variables, got $($scriptRefs.Count)" }
+# AST 级审计：排除注释/字符串误命中；每个被 $script: 引用的变量必须存在真正的 $script:name = 赋值语句。
+$scriptAssignedAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -like 'script:*' }, $true) | ForEach-Object { $_.Left.VariablePath.UserPath.Substring(7) } | Sort-Object -Unique
+$missingAstAssignments = @($scriptRefs | Where-Object { $scriptAssignedAst -notcontains $_ })
+if ($missingAstAssignments.Count -gt 0) { throw "SCRIPT-SCOPE AST AUDIT failed; no AST assignment for: $($missingAstAssignments -join ', ')" }
 
 $names = @(
+
     'Normalize-RootPath', 'Get-PatcherSettingsPath', 'Read-PatcherSettings', 'Write-PatcherSettings',
     'Get-SavedRootInfo', 'Save-RootPath', 'Test-DirectoryPath', 'Test-FilePath', 'Find-InterfacePath',
     'Get-JsonFile', 'Get-ProjectNameForRoot', 'ConvertTo-ObfuscatedSecret', 'ConvertFrom-ObfuscatedSecret',
@@ -1038,6 +1062,79 @@ try {
     if ($installClean -notmatch 'SHA-256 校验失败') { throw "Get-PlainProcessOutput lost the real error: $installClean" }
     foreach ($bad in @('powershell.exe', '所在位置', 'CategoryInfo')) { if ($installClean.IndexOf($bad) -ge 0) { throw "Get-PlainProcessOutput leaked stack noise [$bad]: $installClean" } }
 
+    # (5b) v0.3.1：CDK 仅在实际 Mirror酱 + 通过前置检查后保存；损坏内置 node 显示异常态
+    $saveIdx = $checkUpdateText.LastIndexOf('Save-CdkForRoot')
+    $nodeNeedIdx = $checkUpdateText.IndexOf('$nodePath = Resolve-NodePath')
+    $scriptNeedIdx = $checkUpdateText.IndexOf('找不到 maaend-check-update.js')
+    if ($saveIdx -lt 0 -or $saveIdx -le $nodeNeedIdx -or $saveIdx -le $scriptNeedIdx) {
+        throw "Invoke-CheckUpdate must save CDK only after Node/script checks (save=$saveIdx node=$nodeNeedIdx script=$scriptNeedIdx)"
+    }
+    if ($checkUpdateText.LastIndexOf("`$sourceArg -eq 'mirror'") -lt 0) { throw 'Invoke-CheckUpdate must gate CDK saving on Mirror source' }
+    if ($checkUpdateText.IndexOf('未使用 Mirror酱（CDK）方式，未保存 CDK') -lt 0) { throw 'Invoke-CheckUpdate must log non-Mirror CDK not saved' }
+    $brokenTool = Join-Path $tmp 'BrokenNodeTool'
+    New-Item -ItemType Directory -Path (Join-Path $brokenTool 'runtime') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $brokenTool 'runtime\node.exe'), 'not a real node binary', $utf8NoBom)
+    $brokenInfo = Get-NodeRuntimeInfo -ToolRoot $brokenTool
+    if ($brokenInfo.Present) { throw 'Corrupt bundled node.exe must not be reported Present' }
+    if ($brokenInfo.Label -notlike '*内置文件异常*') { throw "Corrupt bundled node label wrong: $($brokenInfo.Label)" }
+    if ($brokenInfo.ButtonText -notlike '*一键修复*') { throw "Corrupt bundled node button wrong: $($brokenInfo.ButtonText)" }
+    if ($brokenInfo.ConfirmText.IndexOf('官方') -lt 0 -or $brokenInfo.ConfirmText.IndexOf('SHA-256') -lt 0) { throw 'Corrupt bundled node confirmation must explain official download/verification' }
+
+    # (6) v0.3.1 回归：以真实 launcher 方式（& ([ScriptBlock]::Create(...)) 子作用域）无窗口构造窗体，
+    # 验证精简包/完整包下 Update-NodeRuntimeUi 均能更新 Node 标签/按钮/tooltip（v0.3.0 真实入口 bug）。
+    $guiHeadEnd = $guiText.IndexOf("`n# 事件`n")
+    if ($guiHeadEnd -lt 0) { throw 'GUI event-section marker not found for launcher-scope regression' }
+    $guiHead = $guiText.Substring(0, $guiHeadEnd)
+    $launcherInputPath = Join-Path $tmp 'gui-launcher-code.ps1'
+    $launcherWrapperPath = Join-Path $tmp 'gui-launcher-wrapper.ps1'
+    $launcherSwitchRoot = Join-Path $tmp 'LauncherSlimTool'
+    New-Item -ItemType Directory -Path (Join-Path $launcherSwitchRoot 'runtime') -Force | Out-Null
+    $launcherTail = @(
+        '',
+        'Update-NodeRuntimeUi',
+        'Write-Output ("LAUNCHER_NODE_LABEL=" + $script:lblNodeRuntime.Text)',
+        'Write-Output ("LAUNCHER_NODE_BUTTON=" + $script:btnNodeInstall.Text)',
+        'Write-Output ("LAUNCHER_NODE_TOOLTIP=" + $script:toolTipNode.GetToolTip($script:btnNodeInstall))',
+        '$form.Dispose()',
+        'if ($script:GuiLockStream) { $script:GuiLockStream.Dispose(); $script:GuiLockStream = $null }'
+    ) -join "`n"
+    [IO.File]::WriteAllText($launcherInputPath, ($guiHead + "`n" + $launcherTail), $utf8NoBom)
+    $launcherWrapper = @'
+param([string]$CodePath)
+$ErrorActionPreference = 'Stop'
+$code = [IO.File]::ReadAllText($CodePath, [Text.Encoding]::UTF8)
+& ([ScriptBlock]::Create($code))
+'@
+    [IO.File]::WriteAllText($launcherWrapperPath, $launcherWrapper, $utf8NoBom)
+    $launcherPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $fullLauncherLabel = "Node.js 运行时：完整包内置 $($realNodeInfo.Version)"
+    $savedToolHome = $env:MAAEND_PATCHER_TOOL_HOME
+    $savedGuiEnv = $env:MAAEND_PATCHER_GUI
+    $savedEap = $ErrorActionPreference
+    try {
+        $launcherCases = @(
+            @{ Name = 'slim'; Root = $launcherSwitchRoot; Label = 'Node.js 运行时：未安装（精简包）'; Button = '一键安装 Node.js 依赖（官方下载）'; TooltipNeedle = 'nodejs.org' },
+            @{ Name = 'full'; Root = $projectRoot; Label = $fullLauncherLabel; Button = '全局安装 Node.js（使用内置版本）'; TooltipNeedle = '完整包内置' }
+        )
+        foreach ($launcherCase in $launcherCases) {
+            $env:MAAEND_PATCHER_TOOL_HOME = $launcherCase.Root
+            $env:MAAEND_PATCHER_GUI = Join-Path $launcherCase.Root 'runtime\MaaEndPatcherGUI.dat'
+            $ErrorActionPreference = 'Continue'
+            $launcherOut = (& $launcherPs -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File $launcherWrapperPath $launcherInputPath 2>&1 | Out-String)
+            $launcherExit = $LASTEXITCODE
+            $ErrorActionPreference = $savedEap
+            if ($launcherExit -ne 0) { throw "Launcher-scope probe ($($launcherCase.Name)) failed (exit=$launcherExit): $launcherOut" }
+            if ($launcherOut.IndexOf("LAUNCHER_NODE_LABEL=$($launcherCase.Label)") -lt 0) { throw "Launcher-scope Node label not updated ($($launcherCase.Name)): expected [$($launcherCase.Label)], output: $launcherOut" }
+            if ($launcherOut.IndexOf("LAUNCHER_NODE_BUTTON=$($launcherCase.Button)") -lt 0) { throw "Launcher-scope Node button not updated ($($launcherCase.Name)): expected [$($launcherCase.Button)], output: $launcherOut" }
+            if ($launcherOut.IndexOf('LAUNCHER_NODE_TOOLTIP=') -lt 0 -or $launcherOut.IndexOf($launcherCase.TooltipNeedle) -lt 0) { throw "Launcher-scope Node tooltip not updated ($($launcherCase.Name)): $launcherOut" }
+            if ($launcherOut.IndexOf('检测中...') -ge 0 -or $launcherOut.IndexOf('检查 Node.js 运行时...') -ge 0) { throw "Launcher-scope Node row still shows placeholder text ($($launcherCase.Name)): $launcherOut" }
+        }
+    } finally {
+        $ErrorActionPreference = $savedEap
+        if ($null -eq $savedToolHome) { Remove-Item Env:MAAEND_PATCHER_TOOL_HOME -ErrorAction SilentlyContinue } else { $env:MAAEND_PATCHER_TOOL_HOME = $savedToolHome }
+        if ($null -eq $savedGuiEnv) { Remove-Item Env:MAAEND_PATCHER_GUI -ErrorAction SilentlyContinue } else { $env:MAAEND_PATCHER_GUI = $savedGuiEnv }
+    }
+
     Write-Output '[OK] GUI settings: lastRoot round-trip and official-compatible CDK storage'
     Write-Output '[OK] GUI settings: per-root cache-block persistence (auto/manual, restart, multi-root, save failures)'
     Write-Output '[OK] GUI settings: assets/config status, actual cfg basename hotkey backup, CDK tooltip/dead-code checks'
@@ -1046,6 +1143,8 @@ try {
     Write-Output '[OK] GUI settings: R-02 missing-hotkeys backup boundary, R-03 official preview auto-update label'
     Write-Output '[OK] GUI settings: v0.3.0 CDK explicit authorization, keep-version, stable/beta channels, honest cache limit, event-driven network, persistent logs'
     Write-Output '[OK] GUI settings: v0.3.0 Node.js runtime status + dynamic install button (bundled/slim), plain-text install errors'
+    Write-Output '[OK] GUI settings: v0.3.1 real-launcher ScriptBlock scope — Node label/button/tooltip updated (slim/full) + $script: audit'
+    Write-Output '[OK] GUI settings: v0.3.1 CDK save gating (Mirror + post-checks) and corrupt bundled node detection'
 } finally {
     if ($null -eq $originalLocalAppData) { Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue } else { $env:LOCALAPPDATA = $originalLocalAppData }
     if ($null -eq $originalAppData) { Remove-Item Env:APPDATA -ErrorAction SilentlyContinue } else { $env:APPDATA = $originalAppData }

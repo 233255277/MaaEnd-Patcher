@@ -28,6 +28,7 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
 - **一键还原与状态校验**：点击「一键还原」会一次撤销本工具的全部补丁、恢复原始配置并清理生成的任务/Pipeline 文件、导入与版本记录，不需要逐个选择备份；修改文件前自动备份（interface import 与独立 pipeline 文件通过补丁结构安全移除），撤销前会核对新版文件结构，避免覆盖 MaaEnd 更新后的内容；应用/启动后会重新读取实际状态，若某项未达到界面选择（例如版本不匹配导致跳过）会明确报错并中止启动
 - **备份保留策略**：同名备份最多保留 20 份，但会始终保留最早一份原始快照，只淘汰第二早的中间备份；因此反复应用/还原后，连接等待、快捷键等原始值仍能恢复，不会被备份上限挤掉。
 - **高压力恢复可靠性**：传送恢复跳过与当前内容相同的补丁态备份（含失败重试）；未应用传送补丁时还原会明确记录“已是原始状态、无需还原”，不再误报“已不是本工具补丁后的状态”；原始配置没有 `settings.hotkeys` 时，仅当当前快捷键仍是工具写入的单一 `globalEnabled:false` 形状才判定为已应用/整体移除，不会误删后来由 MXU 或用户添加的 `screenshot` 等原生键（显式撤销只恢复全局开关）；官方 preview/alpha/nightly 预发布版显示为「官方预发布（不自动更新）」，不再被误判为自动更新补丁；版本元数据随官方内容指纹失效，官方同号正式版/非 beta 预发布版更新、interface 还原失败后的重试、损坏元数据回退（最早同 base 备份，与 update-check 一致）均有保护；`--help` 任意位置优先返回用法。
+- **真实入口与安装可靠性（v0.3.1）**：`MaaEndPatcherGUI.exe` / `launch-gui.vbs` 的真实 ScriptBlock 入口下 Node.js 运行时标签与安装按钮正确刷新（不再停在“检测中...”）；CDK 仅在实际使用「Mirror酱（CDK）」、手动输入并勾选记住、且通过目录/计费/Node/脚本检查后才保存；损坏或不可识别的内置 `node.exe` 显示「内置文件异常（可一键下载修复）」，由官方下载自动修复；完整版全局安装仅接受官方 v26.15.1（固定 SHA-256、有效签名与版本），覆盖前备份旧文件、失败恢复；用户 PATH 写入保留原 REG_EXPAND_SZ/REG_SZ 类型与 `%变量%`；缓存脚本及输出统一诚实措辞（限制缓存写入，不保证阻止联网或省流量）。
 - **运行日志**：界面日志框保留，同时持久写入 `%LOCALAPPDATA%\MaaEndPatcher\logs\gui.log`（UTF-8，含日期时间；启动时超过 2MB 轮转为 `gui.old.log`；不写 CDK 等敏感值）；「打开日志」按钮直接打开日志文件；启动日志会显示当前日志文件路径。
 
 ## 文件
@@ -100,9 +101,9 @@ MaaEnd 补丁工具：针对 MaaEnd（明日方舟：终末地辅助工具）的
 
 ## 测试
 
-- `tests\run-tests.cmd`：非交互自动化测试：patcher **47**、locale/i18n **32**、update-check **41**、对抗性状态交互 **27**、GUI 设置 **8 项**、Node.js 依赖安装脚本（完整版 bundled/错误校验；设置 `MAAEND_NODE_OFFICIAL_ZIP`/`MAAEND_NODE_SHASUMS` 时另跑精简版官方下载模式与伪造包校验）与隔离缓存 ACL/junction **216 断言**（缓存 ACL 段需要管理员权限，否则明确 SKIP）。
-- `tests\run-gui-e2e.cmd`：真实 GUI 端到端回归，**7 个场景约 881 项断言**（需要交互式桌面；使用临时 fixture、临时 LOCALAPPDATA；不触碰真实 MaaEnd 安装；测试前后会断言 fixture 外部的 MaaEnd/MXU PID 集合完全不变。覆盖主流程/重启/单实例、assets 与混合配置布局、仅启动任务/仅连接等待摘要、启动前停止旧进程、**版本「不修改（保持原版本）」**、以及 v0.3.0 新 UI/CDK 授权/持久日志/事件驱动网络检测）。
-- 构建发布包：`tools\build-release.ps1 -Version v0.3.0`（重新编译无控制台启动器、运行非交互测试并生成完整版 `MaaEnd-Patcher-v0.3.0.zip` 与精简版 `MaaEnd-Patcher-v0.3.0-lite.zip`；完整版含 `runtime\node.exe`，精简版不含）。
+- `tests\run-tests.cmd`：非交互自动化测试：patcher **47**、locale/i18n **32**、update-check **41**、对抗性状态交互 **27**、GUI 设置 **10 项**（含真实 launcher ScriptBlock 作用域回归、CDK 保存门禁/损坏内置 node 识别，并调用隔离缓存 ACL/junction **217 断言**；缓存 ACL 段需要管理员权限，否则明确 SKIP）、Node.js 依赖安装脚本（默认 **4 项**：bundled 全局安装、非法版本、伪造内置 node 拒绝、用户 PATH 保留 REG_EXPAND_SZ/变量/幂等；设置 `MAAEND_NODE_OFFICIAL_ZIP`/`MAAEND_NODE_SHASUMS` 时另跑官方 zip 安装、伪造 zip 拒绝、损坏内置官方修复，共 **7 项**；设置但文件缺失会明确失败而非 SKIP）。
+- `tests\run-gui-e2e.cmd`：真实 GUI 端到端回归，**8 个场景约 969 项断言**（需要交互式桌面；使用临时 fixture、临时 LOCALAPPDATA；不触碰真实 MaaEnd 安装；测试前后会断言 fixture 外部的 MaaEnd/MXU PID 集合完全不变。覆盖主流程/重启/单实例、assets 与混合配置布局、仅启动任务/仅连接等待摘要、启动前停止旧进程、**版本「不修改（保持原版本）」**、v0.3.0 新 UI/CDK 授权/持久日志/事件驱动网络检测，以及 **v0.3.1 精简包通过真实 `MaaEndPatcherGUI.exe → launch-gui.vbs` 启动 + Node 安装按钮确认框点“否”（不安装/不写真实 PATH）**）。
+- 构建发布包：`tools\build-release.ps1 -Version v0.3.1`（重新编译无控制台启动器、运行非交互测试并生成完整版 `MaaEnd-Patcher-v0.3.1.zip` 与精简版 `MaaEnd-Patcher-v0.3.1-lite.zip`；完整版含 `runtime\node.exe`，精简版不含）。
 - 补丁状态摘要：核心补丁全部就绪显示「已是最新」；只应用了部分可选功能（启动任务、旧版制作、滑索、快捷键、自动更新调试版、本工具修改过的连接等待等）显示「已应用（部分功能）」；均未应用显示「尚未应用」。
 
 ## 依赖
